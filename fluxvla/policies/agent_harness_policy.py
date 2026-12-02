@@ -38,9 +38,9 @@ class _HarnessPlanner:
 class AgentHarnessPolicy(HierarchicalPolicy):
     """Literal skills and execution memory, without a success oracle.
 
-    API planners receive bounded execution memory; existing subtask-only VLMs
-    keep their original image+goal prompt. Tensor preprocessing and action
-    postprocessing remain the original HierarchicalPolicy/VLA path. Native
+    API planners receive bounded execution memory; local VLMs can opt into
+    memory text while plain subtask SFT stays unchanged. Action preprocessing
+    and postprocessing remain the original HierarchicalPolicy/VLA path. Native
     sync and RTC runners retain their existing execution barriers and ACKs.
     """
 

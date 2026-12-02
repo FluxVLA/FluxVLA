@@ -465,7 +465,11 @@ def test_harness_configs_preserve_models_and_full_schedule(backend):
         ROOT /
         f'configs/hierarchical/robodojo_pi05_{backend}_agent_harness.py')
     assert cfg.inference_model == base.inference_model
-    assert cfg.policy.planner == base.policy.planner
+    planner = dict(cfg.policy.planner)
+    if backend == 'qwen35':
+        assert planner.pop('use_agent_memory') is True
+        assert planner.pop('memory_max_tokens') == 1024
+    assert planner == base.policy.planner
     assert cfg.eval.dataset == base.eval.dataset
     assert cfg.policy.subtask_source == base.policy.subtask_source
     assert cfg.policy.type == 'AgentHarnessPolicy'

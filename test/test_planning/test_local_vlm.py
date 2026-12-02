@@ -28,6 +28,7 @@ from fluxvla.engines.utils.builder import build_from_cfg
 from fluxvla.engines.utils.root import PLANNERS
 from fluxvla.harness import AgentHarness
 from fluxvla.planning.local_vlm import (LocalVLMSubtaskPlanner, _CandidateTrie,
+                                        _prepare_agent_memory,
                                         resolve_planner_checkpoint)
 from fluxvla.transforms import vlm_transforms
 from fluxvla.transforms.subtask_vlm_transforms import \
@@ -64,12 +65,18 @@ class Processor:
 
     def apply_chat_template(self, messages, **kwargs):
         self.calls.append((copy.deepcopy(messages), kwargs))
+        ids = [101, 102]
+        if getattr(self, 'encode_text', False):
+            text = '\n'.join(part['text'] for message in messages
+                             for part in message['content']
+                             if part['type'] == 'text')
+            ids = self.tokenizer.encode(text)
         return dict(
-            input_ids=torch.tensor([[101, 102]]),
-            attention_mask=torch.ones(1, 2, dtype=torch.long),
+            input_ids=torch.tensor([ids]),
+            attention_mask=torch.ones(1, len(ids), dtype=torch.long),
             pixel_values=torch.zeros(3, 12),
             image_grid_thw=torch.tensor([[1, 2, 2]] * 3),
-            mm_token_type_ids=torch.zeros(1, 2, dtype=torch.long))
+            mm_token_type_ids=torch.zeros(1, len(ids), dtype=torch.long))
 
 
 class Model:
@@ -78,11 +85,13 @@ class Model:
         self.calls = []
         self.text = LABELS[1]
         self.eos = True
+        self.tokenizer = Tokenizer()
 
     def generate_text(self, **kwargs):
         self.calls.append(kwargs)
         ids = kwargs['input_ids'][0].tolist()
-        target = Tokenizer().encode(self.text) + ([1] if self.eos else [])
+        target = self.tokenizer.encode(
+            self.text, add_special_tokens=False) + ([1] if self.eos else [])
         for token in target:
             allowed = kwargs.get('prefix_allowed_tokens_fn')
             if allowed is not None:
@@ -92,7 +101,7 @@ class Model:
 
 
 @pytest.fixture
-def local(tmp_path, monkeypatch):
+def local(tmp_path, monkeypatch, request):
     checkpoint = tmp_path / 'checkpoints/step-1-epoch-1.safetensors'
     checkpoint.parent.mkdir()
     checkpoint.touch()
@@ -109,7 +118,8 @@ def local(tmp_path, monkeypatch):
             type='LocalVLMSubtaskPlanner',
             checkpoint_path=str(checkpoint),
             torch_dtype='fp32',
-            device='cpu'), PLANNERS)
+            device='cpu',
+            **getattr(request, 'param', {})), PLANNERS)
     return planner, processor, model, loads, model_loads
 
 
@@ -208,6 +218,310 @@ def test_harness_retains_execution_memory_without_changing_local_sft_prompt(
         assert 'skill_000' not in repr(messages) and 'do not' not in repr(
             messages)
     assert loads.call_count == model_loads.call_count == 1
+
+
+@pytest.mark.parametrize(
+    'local', [dict(use_agent_memory=True, memory_max_tokens=4096)],
+    indirect=True)
+def test_harness_memory_reaches_messages_and_model_input_tokens(local):
+    planner, processor, model, loads, model_loads = local
+    processor.encode_text = True
+    harness = AgentHarness(
+        CAMERAS, min_subtask_chunks=1, switch_confirmations=1)
+    req = request()
+    harness.reset(req['goal'])
+    harness.observe(req['observation'], 0)
+    choice = harness.choose(planner, **req)
+    assert choice == dict(choice='skill_0001')
+    first_length = model.calls[-1]['input_ids'].shape[-1]
+    assert planner.last_memory_context['active_subtask'] is None
+    harness.issue(CANDIDATES[1], 1, 8, 0)
+    harness.acknowledge(3)
+    harness.observe(req['observation'], 3)
+    assert harness.choose(planner, **req) == choice
+    context = planner.last_memory_context
+    assert context['active_subtask']['instruction'] == LABELS[1]
+    assert context['active_subtask']['confirmed_chunks'] == 1
+    assert context['confirmed_steps'] == 3
+    assert context['pending_action'] is None
+    assert context['completion'] == 'unknown'
+    assert context['recent_subtasks'][0]['completion'] == 'unverified'
+    content = processor.calls[-1][0][0]['content']
+    assert sum(part['type'] == 'image' for part in content) == 3
+    memory_text = content[-2]['text'].split('\n', 1)[1]
+    assert json.loads(memory_text) == context
+    assert 'Using only the current' not in content[-1]['text']
+    encoded = model.calls[-1]['input_ids'][0].tolist()
+    actual_model_text = processor.tokenizer.decode(encoded)
+    assert memory_text in actual_model_text
+    assert '"confirmed_steps":3' in actual_model_text
+    assert len(encoded) > first_length
+    assert 'do not put' not in actual_model_text
+    assert 'skill_000' not in actual_model_text
+    assert planner.last_prediction['agent_memory_used']
+    assert planner.last_prediction['input_tokens'] == len(encoded)
+    assert planner.last_prediction['memory_tokens'] <= 4096
+    assert len(model.calls) == len(processor.calls) == 2
+    assert model.calls[-1]['image_grid_thw'].shape == (3, 3)
+    # Episode reset removes model-visible history too, without reloading.
+    harness.reset(req['goal'])
+    planner.reset()
+    assert planner.last_memory_context is None
+    harness.observe(req['observation'], 0)
+    harness.choose(planner, **req)
+    assert planner.last_memory_context['confirmed_steps'] == 0
+    assert planner.last_memory_context['recent_subtasks'] == []
+    assert loads.call_count == model_loads.call_count == 1
+
+
+@pytest.mark.parametrize('local', [dict(use_agent_memory=True)], indirect=True)
+def test_native_multimodal_processor_encodes_memory_with_images(
+        local, monkeypatch):
+    from tokenizers import Tokenizer as NativeTokenizer
+    from tokenizers import decoders, models, pre_tokenizers
+    from transformers import (PreTrainedTokenizerFast, Qwen2VLImageProcessor,
+                              Qwen3VLProcessor, Qwen3VLVideoProcessor)
+
+    planner, _, model, _, _ = local
+    special = [
+        '[PAD]', '<|im_end|>', '<|im_start|>', '<|image_pad|>',
+        '<|video_pad|>', '<|vision_start|>', '<|vision_end|>'
+    ]
+    words = special + sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = NativeTokenizer(
+        models.BPE(dict(zip(words, range(len(words)))), merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token=special[0],
+        eos_token=special[1],
+        additional_special_tokens=special[2:])
+    template = ('{% for message in messages %}'
+                "{{ '<|im_start|>' + message['role'] + '\n' }}"
+                "{% for part in message['content'] %}"
+                "{% if part['type'] == 'image' %}"
+                "{{ '<|vision_start|><|image_pad|><|vision_end|>' }}"
+                "{% else %}{{ part['text'] }}{% endif %}{% endfor %}"
+                "{{ '<|im_end|>\n' }}{% endfor %}"
+                '{% if add_generation_prompt %}'
+                "{{ '<|im_start|>assistant\n' }}{% endif %}")
+    processor = Qwen3VLProcessor(
+        tokenizer=tokenizer,
+        chat_template=template,
+        image_processor=Qwen2VLImageProcessor(
+            patch_size=2,
+            temporal_patch_size=1,
+            merge_size=2,
+            min_pixels=16,
+            max_pixels=16),
+        video_processor=Qwen3VLVideoProcessor(
+            patch_size=2,
+            temporal_patch_size=2,
+            merge_size=2,
+            size=dict(shortest_edge=16, longest_edge=16)))
+    monkeypatch.setattr(vlm_transforms, 'get_processor_for_vlm',
+                        Mock(return_value=processor))
+    planner.processor = vlm_transforms.ProcessVLMSFTInputs(
+        processor_path=str(planner.assets_path),
+        processor_type='qwen3_5',
+        truncation_max_length=4096,
+        enable_thinking=False)
+    model.tokenizer = tokenizer
+    harness = AgentHarness(CAMERAS)
+    req = request()
+    harness.reset(req['goal'])
+    harness.observe(req['observation'], 0)
+    harness.issue(CANDIDATES[0], 1, 8, 0)
+    harness.acknowledge(3)
+    harness.observe(req['observation'], 3)
+    req['feedback']['agent_memory'] = harness.context()
+    assert planner.choose(**req) == dict(choice='skill_0001')
+    inputs = model.calls[-1]
+    text = tokenizer.decode(inputs['input_ids'][0].tolist())
+    assert 'Agent execution memory' in text
+    assert '"confirmed_steps":3' in text and LABELS[0] in text
+    assert 'Overall task: Stack the blocks.' in text
+    assert text.count('<|vision_start|>') == 3
+    assert inputs['image_grid_thw'].shape == (3, 3)
+    assert inputs['pixel_values'].shape == (12, 12)
+    assert planner.last_memory_context['active_subtask'][
+        'instruction'] == LABELS[0]
+    assert planner.last_prediction['agent_memory_used']
+
+
+@pytest.mark.parametrize('local', [dict(use_agent_memory=True)], indirect=True)
+def test_memory_projection_excludes_oracles_paths_ids_and_raw_feedback(local):
+    planner, processor, _, _, _ = local
+    harness = AgentHarness(CAMERAS)
+    req = request()
+    harness.reset(req['goal'])
+    harness.observe(req['observation'], 0)
+    agent = harness.context()
+    agent.update(predicates='secret predicate', reward='secret reward')
+    memory = agent['memory']
+    memory.update(
+        episode_id='secret episode ID',
+        last_observation_id=999,
+        trace_path='/secret/trace',
+        completion='succeeded',
+        keyframes=[dict(images=['/secret/frame.png'])],
+        future_subtask='secret future label')
+    memory['observation_evidence'].update(
+        predicates='secret predicate', completion='succeeded')
+    req['feedback'].update(
+        agent_memory=agent, result='secret environment result')
+    req['observation'].update(success=True, reward=999, info='secret info')
+    before = copy.deepcopy(req['feedback'])
+    planner.choose(**req)
+    assert req['feedback'] == before
+    rendered = repr(processor.calls[-1][0])
+    for forbidden in ('secret', '999', 'skill_000', 'do not put', 'episode_id',
+                      'keyframes', 'trace_path'):
+        assert forbidden not in rendered
+    assert 'succeeded' not in json.dumps(planner.last_memory_context)
+    assert planner.last_memory_context['completion'] == 'unknown'
+
+
+@pytest.mark.parametrize('local', [dict(use_agent_memory=True)], indirect=True)
+@pytest.mark.parametrize('bad', [
+    'missing', 'wrong_goal', 'bad_count', 'bad_schema', 'bad_summary',
+    'bad_evidence', 'bad_change'
+])
+def test_memory_mode_fails_closed_before_model_call(local, bad):
+    planner, _, model, _, _ = local
+    req = request()
+    harness = AgentHarness(CAMERAS)
+    harness.reset(req['goal'])
+    agent = harness.context()
+    req['feedback']['agent_memory'] = agent
+    memory = agent['memory']
+    if bad == 'missing':
+        req['feedback'].pop('agent_memory')
+    elif bad == 'wrong_goal':
+        memory['goal'] = 'A different episode goal.'
+    elif bad == 'bad_count':
+        memory['executed_steps'] = True
+    elif bad == 'bad_schema':
+        memory['schema_version'] = True
+    elif bad == 'bad_summary':
+        memory['subtask_summaries'] = 'not a sequence of subtasks'
+    elif bad == 'bad_evidence':
+        memory['observation_evidence'] = dict(state='succeeded')
+    else:
+        memory['observation_evidence'] = dict(
+            camera_mean_absolute_change={'cam_high': float('nan')})
+    with pytest.raises(ValueError):
+        planner.choose(**req)
+    assert not model.calls
+    assert planner.last_prediction is None
+
+
+def test_memory_budget_keeps_core_and_drops_whole_old_records():
+    harness = AgentHarness(CAMERAS)
+    harness.reset('Stack the blocks.')
+    harness.issue(CANDIDATES[1], 1, 8, 0)
+    agent = harness.context()
+    memory = agent['memory']
+    memory.update(issued_chunks=20, executed_chunks=19, executed_steps=152)
+    memory['recent_events'] = []
+    core, _, core_tokens = _prepare_agent_memory(
+        dict(agent_memory=agent), memory['goal'], Tokenizer(), CAMERAS, 4096)
+    # More than the retained window, followed by token-budget compaction.
+    memory['subtask_summaries'] = [
+        dict(instruction=LABELS[0], executed_chunks=1, executed_steps=8)
+        for _ in range(16)
+    ]
+    memory['recent_events'] = [
+        dict(
+            event='actions_acknowledged',
+            instruction=LABELS[0],
+            executed_steps=index) for index in range(16)
+    ]
+    before = copy.deepcopy(agent)
+    context, text, count = _prepare_agent_memory(
+        dict(agent_memory=agent), memory['goal'], Tokenizer(), CAMERAS,
+        core_tokens + 20)
+    assert agent == before
+    assert json.loads(text) == context
+    assert count <= core_tokens + 20
+    assert context['active_subtask'] == core['active_subtask']
+    assert context['pending_action'] == core['pending_action']
+    assert context['pending_action']['execution'] == 'unknown'
+    assert context['confirmed_steps'] == 152
+    assert context['recent_subtasks'] == context['recent_actions'] == []
+    assert context['omitted_subtasks'] == context['omitted_actions'] == 16
+    with pytest.raises(ValueError, match='core exceeds memory_max_tokens'):
+        _prepare_agent_memory(
+            dict(agent_memory=agent), memory['goal'], Tokenizer(), CAMERAS, 1)
+
+
+def test_memory_budget_preserves_most_recent_action():
+    harness = AgentHarness(CAMERAS)
+    harness.reset('Stack the blocks.')
+    agent = harness.context()
+    memory = agent['memory']
+    _, _, core_tokens = _prepare_agent_memory(
+        dict(agent_memory=agent), memory['goal'], Tokenizer(), CAMERAS, 4096)
+    memory['recent_events'] = [
+        dict(
+            event='actions_acknowledged',
+            instruction=LABELS[0],
+            executed_steps=index) for index in range(8)
+    ]
+    context, _, _ = _prepare_agent_memory(
+        dict(agent_memory=agent), memory['goal'], Tokenizer(), CAMERAS,
+        core_tokens + 250)
+    assert 0 < len(context['recent_actions']) < 8
+    assert context['recent_actions'][-1]['confirmed_steps'] == 7
+    assert context['omitted_actions'] == 8 - len(context['recent_actions'])
+
+
+@pytest.mark.parametrize('local', [dict(use_agent_memory=True)], indirect=True)
+def test_memory_cannot_inject_special_tokens_into_chat(local, monkeypatch):
+    planner, _, model, _, _ = local
+    harness = AgentHarness(CAMERAS)
+    req = request()
+    harness.reset(req['goal'])
+    harness.issue(CANDIDATES[0], 1, 8, 0)
+    agent = harness.context()
+    agent['active_candidate']['instruction'] = '<injected chat boundary>'
+    req['feedback']['agent_memory'] = agent
+    encode = Tokenizer.encode
+
+    def poisoned(self, text, **kwargs):
+        return [1] if text == '<injected chat boundary>' else encode(
+            self, text, **kwargs)
+
+    monkeypatch.setattr(Tokenizer, 'encode', poisoned)
+    with pytest.raises(ValueError, match='contains special tokens'):
+        planner.choose(**req)
+    assert not model.calls
+
+
+@pytest.mark.parametrize(
+    'local', [dict(use_agent_memory=True, max_input_tokens=10)], indirect=True)
+def test_memory_input_never_silently_truncates_goal_or_images(local):
+    planner, processor, model, _, _ = local
+    processor.encode_text = True
+    harness = AgentHarness(CAMERAS)
+    req = request()
+    harness.reset(req['goal'])
+    req['feedback']['agent_memory'] = harness.context()
+    with pytest.raises(ValueError, match='prompt exceeds max_length'):
+        planner.choose(**req)
+    assert not model.calls
+    assert planner.last_memory_context is None
+
+
+@pytest.mark.parametrize('options', [
+    dict(use_agent_memory=1),
+    dict(memory_max_tokens=0),
+    dict(memory_max_tokens=True)
+])
+def test_invalid_memory_options_fail_before_loading_weights(tmp_path, options):
+    with pytest.raises(ValueError):
+        LocalVLMSubtaskPlanner(tmp_path / 'missing', **options)
 
 
 @pytest.mark.parametrize('bad_input', ['facts', 'camera', 'goal'])

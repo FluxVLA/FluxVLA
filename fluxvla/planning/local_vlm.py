@@ -14,8 +14,10 @@
 """Local, subtask-supervised VLM backend for the ordinary planner interface."""
 
 import json
+import math
 import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -25,6 +27,142 @@ from safetensors.torch import load_file
 from fluxvla.engines.utils.name_map import str_to_dtype
 from fluxvla.engines.utils.root import PLANNERS
 from .backends import _planner_camera_observation, _validate_image_keys
+
+
+def _memory_count(record, key):
+    value = record.get(key, 0)
+    if type(value) is not int or value < 0:
+        raise ValueError(f'Agent memory {key} must be a nonnegative integer')
+    return value
+
+
+def _memory_instruction(record, tokenizer):
+    if not isinstance(record, Mapping):
+        raise ValueError('Agent memory subtask must be a mapping')
+    instruction = record.get('instruction')
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError('Agent memory requires a literal subtask instruction')
+    tokens = tokenizer.encode(instruction, add_special_tokens=False)
+    if any(token in tokenizer.all_special_ids for token in tokens):
+        raise ValueError('Agent memory instruction contains special tokens')
+    return instruction
+
+
+def _prepare_agent_memory(feedback, goal, tokenizer, image_keys, max_tokens):
+    """Project owned execution evidence; prune records, never prompt tokens.
+
+    No raw feedback, simulator facts, paths, bookkeeping IDs, or assumed
+    completion enters the prompt. Current/pending instructions and total
+    execution counters survive pruning; old optional records are dropped.
+    """
+    agent = feedback.get('agent_memory') if isinstance(feedback,
+                                                       Mapping) else None
+    memory = agent.get('memory') if isinstance(agent, Mapping) else None
+    if (not isinstance(memory, Mapping)
+            or type(memory.get('schema_version')) is not int
+            or memory['schema_version'] != 1):
+        raise ValueError('Memory-aware local planner requires '
+                         "feedback['agent_memory'] from AgentHarness")
+    if (not isinstance(memory.get('goal'), str)
+            or memory['goal'].strip() != goal.strip()):
+        raise ValueError('Agent memory goal does not match the current goal')
+    active = agent.get('active_candidate')
+    if active is not None:
+        active = dict(
+            instruction=_memory_instruction(active, tokenizer),
+            confirmed_chunks=_memory_count(agent, 'active_executed_chunks'),
+            completion='unverified')
+    pending = memory.get('pending')
+    if pending is not None:
+        pending = dict(
+            instruction=_memory_instruction(pending, tokenizer),
+            predicted_horizon=_memory_count(pending, 'horizon'),
+            execution='unknown')
+    summaries = memory.get('subtask_summaries', [])
+    events = memory.get('recent_events', [])
+    if not isinstance(summaries,
+                      (list, tuple)) or not isinstance(events, (list, tuple)):
+        raise ValueError('Agent memory summaries/events must be sequences')
+    recent_subtasks = [
+        dict(
+            instruction=_memory_instruction(item, tokenizer),
+            confirmed_chunks=_memory_count(item, 'executed_chunks'),
+            confirmed_steps=_memory_count(item, 'executed_steps'),
+            completion='unverified') for item in summaries[-8:]
+    ]
+    recent_actions = []
+    for item in events[-8:]:
+        if not isinstance(item, Mapping):
+            raise ValueError('Agent memory event must be a mapping')
+        event = item.get('event')
+        if event not in ('actions_issued', 'actions_acknowledged',
+                         'actions_cancelled'):
+            continue
+        action = dict(
+            event=event, instruction=_memory_instruction(item, tokenizer))
+        if event == 'actions_issued':
+            action.update(
+                predicted_horizon=_memory_count(item, 'horizon'),
+                execution='unknown')
+        else:
+            action.update(
+                confirmed_steps=_memory_count(item, 'executed_steps'),
+                completion='unverified')
+        recent_actions.append(action)
+    evidence = memory.get('observation_evidence') or {}
+    if not isinstance(evidence, Mapping):
+        raise ValueError('Agent memory observation evidence must be a mapping')
+    state = evidence.get('state', 'unknown')
+    if state not in ('changed', 'no_observed_change', 'unknown'):
+        raise ValueError('Invalid agent memory visual-change state')
+    differences = evidence.get('camera_mean_absolute_change', {})
+    if not isinstance(differences, Mapping):
+        raise ValueError('Agent memory camera changes must be a mapping')
+    changes = {}
+    for key in image_keys:
+        if key not in differences:
+            continue
+        value = differences[key]
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or not 0 <= value <= 1):
+            raise ValueError('Invalid agent memory camera-change value')
+        changes[key] = round(value, 5)
+    context = dict(
+        active_subtask=active,
+        issued_chunks=_memory_count(memory, 'issued_chunks'),
+        confirmed_chunks=_memory_count(memory, 'executed_chunks'),
+        confirmed_steps=_memory_count(memory, 'executed_steps'),
+        pending_action=pending,
+        recent_subtasks=recent_subtasks,
+        recent_actions=recent_actions,
+        visual_change=dict(state=state, camera_mean_absolute_change=changes),
+        no_change_chunks=_memory_count(agent, 'no_change_chunks'),
+        semantic_progress='unknown',
+        completion='unknown',
+        omitted_subtasks=max(0,
+                             len(summaries) - len(recent_subtasks)),
+        omitted_actions=sum(
+            isinstance(item, Mapping) and item.get('event') in (
+                'actions_issued', 'actions_acknowledged', 'actions_cancelled')
+            for item in events[:-8]))
+    while True:
+        text = json.dumps(
+            context,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(',', ':'))
+        count = len(tokenizer.encode(text, add_special_tokens=False))
+        if count <= max_tokens:
+            return context, text, count
+        if recent_subtasks:
+            recent_subtasks.pop(0)
+            context['omitted_subtasks'] += 1
+        elif recent_actions:
+            recent_actions.pop(0)
+            context['omitted_actions'] += 1
+        else:
+            raise ValueError('Agent memory core exceeds memory_max_tokens; '
+                             'increase the memory budget')
 
 
 def resolve_planner_checkpoint(path):
@@ -121,13 +259,15 @@ class _CandidateTrie:
 
 @PLANNERS.register_module()
 class LocalVLMSubtaskPlanner:
-    """Current cameras + goal -> trained subtask text -> candidate ID.
+    """Current cameras + goal (+ optional memory) -> literal subtask -> ID.
 
     Uses the saved native architecture/processor and strict full checkpoint
     loading. No API, simulator predicates, candidate list in the prompt, or
     training frame/episode index enters the VLM. The vocabulary constraint
     acts only during decoding. These SFT labels do not train task completion,
     so this backend deliberately supports completion_mode='disabled' only.
+    AgentHarness can opt into bounded execution-memory text; ordinary SFT
+    and per-request inference retain their original history-free prompt.
     """
 
     def __init__(self,
@@ -142,7 +282,9 @@ class LocalVLMSubtaskPlanner:
                  torch_dtype='bf16',
                  attn_implementation='sdpa',
                  constrained_decoding=True,
-                 completion_mode='disabled'):
+                 completion_mode='disabled',
+                 use_agent_memory=False,
+                 memory_max_tokens=1024):
         if completion_mode != 'disabled':
             raise ValueError('Subtask-only VLM checkpoints cannot judge '
                              'completion; use completion_mode="disabled"')
@@ -150,6 +292,10 @@ class LocalVLMSubtaskPlanner:
             raise ValueError('max_new_tokens must be an integer of at least 2')
         if type(constrained_decoding) is not bool:
             raise ValueError('constrained_decoding must be a boolean')
+        if type(use_agent_memory) is not bool:
+            raise ValueError('use_agent_memory must be a boolean')
+        if type(memory_max_tokens) is not int or memory_max_tokens < 1:
+            raise ValueError('memory_max_tokens must be a positive integer')
         self.completion_mode = completion_mode
         self.image_keys = _validate_image_keys(image_keys)
         if not self.image_keys:
@@ -170,9 +316,12 @@ class LocalVLMSubtaskPlanner:
             raise ValueError('Planner torch_dtype must be fp32, bf16 or fp16')
         self.max_new_tokens = max_new_tokens
         self.constrained_decoding = constrained_decoding
+        self.use_agent_memory = use_agent_memory
+        self.memory_max_tokens = memory_max_tokens
         self._candidate_key = None
         self._trie = None
         self.last_prediction = None
+        self.last_memory_context = None
         from fluxvla.transforms.vlm_transforms import ProcessVLMSFTInputs
         self.processor = ProcessVLMSFTInputs(
             processor_path=str(self.assets_path),
@@ -187,7 +336,8 @@ class LocalVLMSubtaskPlanner:
         self.model = self._load_model(attn_implementation, torch_dtype)
         print(
             f'[FluxVLA][local-vlm] ready checkpoint={self.checkpoint_path} '
-            f'device={self.device} dtype={self.dtype}',
+            f'device={self.device} dtype={self.dtype} '
+            f'agent_memory={self.use_agent_memory}',
             flush=True)
 
     def _load_model(self, attn_implementation, torch_dtype):
@@ -213,6 +363,7 @@ class LocalVLMSubtaskPlanner:
         # Vocabulary/tokenizer caches are stateless; no images or KV cache
         # survive reset, including the existing per-request serving mode.
         self.last_prediction = None
+        self.last_memory_context = None
 
     @torch.inference_mode()
     def choose(self, *, goal, observation, facts, candidates, history,
@@ -221,15 +372,24 @@ class LocalVLMSubtaskPlanner:
             build_subtask_vlm_messages
 
         self.last_prediction = None
+        self.last_memory_context = None
         if facts:
             raise ValueError('Local subtask planner must not receive facts')
         cameras = _planner_camera_observation(self.image_keys, observation)
+        tokenizer = self.processor._get_processor().tokenizer
+        memory_context, memory_text, memory_tokens = None, None, 0
+        if self.use_agent_memory:
+            if not isinstance(goal, str) or not goal.strip():
+                raise ValueError('A nonempty whole-task goal is required')
+            memory_context, memory_text, memory_tokens = _prepare_agent_memory(
+                feedback, goal, tokenizer, self.image_keys,
+                self.memory_max_tokens)
         messages = build_subtask_vlm_messages(
             goal, [Image.fromarray(cameras[key]) for key in self.image_keys],
-            self.image_keys)
-        # History/feedback are intentionally unused: the training prompt has
-        # only the current views and whole-task goal, never an answer or IDs.
-        tokenizer = self.processor._get_processor().tokenizer
+            self.image_keys,
+            memory_text=memory_text)
+        # Only owned, projected agent_memory is used; arbitrary history,
+        # feedback and observation['info'] never enter the model prompt.
         eos = self.processor.eos_token_id
         if type(eos) is not int:
             raise ValueError('Local planner requires one EOS token ID')
@@ -240,6 +400,7 @@ class LocalVLMSubtaskPlanner:
             self._candidate_key = key
         inputs = self.processor.encode_messages(messages)
         inputs = {key: value.to(self.device) for key, value in inputs.items()}
+        self.last_memory_context = memory_context
         prompt_length = inputs['input_ids'].shape[-1]
         options = dict(
             max_new_tokens=self.max_new_tokens,
@@ -277,5 +438,8 @@ class LocalVLMSubtaskPlanner:
             choice=choice,
             generated_tokens=len(ids),
             inference_time_s=time.monotonic() - started,
-            constrained_decoding=self.constrained_decoding)
+            constrained_decoding=self.constrained_decoding,
+            agent_memory_used=self.use_agent_memory,
+            memory_tokens=memory_tokens,
+            input_tokens=prompt_length)
         return dict(choice=choice)

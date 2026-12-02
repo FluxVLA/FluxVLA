@@ -15,7 +15,8 @@
 
 Full scheduling is inherited; launch.json selects small debug batches.
 Requires a Themis client supporting send_policy_context and one model worker.
-Local Qwen keeps its SFT image+goal prompt and cannot declare task completion.
+Local Qwen receives current images + goal + bounded execution-memory text.
+Its subtask-only checkpoint still cannot declare task completion.
 Output/trace locations are supplied by launch arguments, not checkpoint paths.
 """
 
@@ -23,6 +24,7 @@ _base_ = ['./robodojo_pi05_qwen35.py']
 
 policy = dict(
     type='AgentHarnessPolicy',
+    planner=dict(use_agent_memory=True, memory_max_tokens=1024),
     harness=dict(
         min_subtask_chunks=2,
         switch_confirmations=2,
