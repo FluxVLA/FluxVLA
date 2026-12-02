@@ -882,6 +882,7 @@ def test_robodojo_reset_through_policy_until_native_episode_end(
     client = SimpleNamespace(
         reset=lambda *args: None,
         set_episode_id=lambda value: None,
+        observe=lambda observation: None,
         predict_action=predict)
     job = build_episode_jobs([task], 1, 17, 'native-regression')[0]
     result = execute_episode(
