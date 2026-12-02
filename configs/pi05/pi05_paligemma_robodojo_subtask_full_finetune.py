@@ -28,8 +28,9 @@ Defaults: 2 GPUs, 2 samples/GPU, accumulation 1 => global batch 4,
 60k optimizer updates. Full sharding and no EMA reduce memory requirements.
 For another GPU count, adjust accumulation to keep the desired global batch.
 Only local JSONL logging is enabled, so no WandB/API credentials are needed.
-Frame-data Arrow caches default to CPFS rather than the system disk. Override
-with HF_DATASETS_CACHE or train_dataloader.dataset.datasets.0.cache_dir.
+Data and frame-data Arrow caches default to repository-relative paths.
+Override ROBODOJO_SUBTASK_DATA_ROOT and HF_DATASETS_CACHE for shared mounts,
+or set train_dataloader.dataset.datasets.0.cache_dir through --cfg-options.
 
 Run from the FluxVLA repository with the fluxvla Python environment:
     torchrun --standalone --nproc_per_node=2 scripts/train.py \\
@@ -45,9 +46,8 @@ import os
 
 _base_ = './pi05_paligemma_robodojo_full_finetune.py'
 
-data_root = os.environ.get(
-    'ROBODOJO_SUBTASK_DATA_ROOT',
-    '/mnt/data/cpfs/users/neri/robodojo/RoboDojo_lerobot_v3')
+data_root = os.environ.get('ROBODOJO_SUBTASK_DATA_ROOT',
+                           './datasets/RoboDojo_lerobot_v3')
 
 train_dataloader = _base_.train_dataloader
 train_dataloader.per_device_batch_size = 2
@@ -62,8 +62,7 @@ _source = train_dataloader.dataset.datasets[0]
 _source.type = 'ParquetDatasetV3'
 _source.data_root_path = [data_root]
 _source.cache_dir = (
-    os.environ.get('HF_DATASETS_CACHE')
-    or '/mnt/data/cpfs/.cache/fluxvla/hf-datasets')
+    os.environ.get('HF_DATASETS_CACHE') or './datasets/.cache/hf-datasets')
 _source.instruction_source = 'subtask'
 _source.subtask_prefix = 'dense'
 _source.pop('supervise_terminal_padding')

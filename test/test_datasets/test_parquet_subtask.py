@@ -517,6 +517,7 @@ def test_subtask_honors_action_dtype(tmp_path, dataset_class):
 
 
 def test_robodojo_subtask_config_contract(monkeypatch):
+    monkeypatch.delenv('ROBODOJO_SUBTASK_DATA_ROOT', raising=False)
     monkeypatch.delenv('HF_DATASETS_CACHE', raising=False)
     root = Path(__file__).resolve().parents[2]
     cfg = Config.fromfile(root / 'configs/pi05/'
@@ -524,7 +525,8 @@ def test_robodojo_subtask_config_contract(monkeypatch):
     dataset = cfg.train_dataloader.dataset
     source = dataset.datasets[0]
     assert source.type == 'ParquetDatasetV3'
-    assert source.cache_dir == '/mnt/data/cpfs/.cache/fluxvla/hf-datasets'
+    assert source.data_root_path == ['./datasets/RoboDojo_lerobot_v3']
+    assert source.cache_dir == './datasets/.cache/hf-datasets'
     assert source.instruction_source == 'subtask'
     assert source.subtask_prefix == 'dense'
     assert source.action_window_size == cfg.model.n_action_steps == 50

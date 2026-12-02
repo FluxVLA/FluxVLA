@@ -650,6 +650,7 @@ Download the required datasets and place them under `./datasets`. Download only 
 | RoboTwin Clean          | [limxdynamics/FluxVLAData/robotwin_lerobotv2.1/robotwin_clean_lerobotv2.1](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robotwin_lerobotv2.1/robotwin_clean_lerobotv2.1)           |
 | RoboTwin Random         | [limxdynamics/FluxVLAData/robotwin_lerobotv2.1/robotwin_randomized_lerobotv2.1](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robotwin_lerobotv2.1/robotwin_randomized_lerobotv2.1) |
 | RoboDojo                | [RoboDojo-Benchmark/RoboDojo (LeRobot v2.1)](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/main/data/RoboDojo_lerobot_v21_video)                                                      |
+| RoboDojo v3 + subtasks  | [limxdynamics/FluxVLAData/RoboDojo_lerobot_v3](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RoboDojo_lerobot_v3)                                                                   |
 | ARM manual test         | [limxdynamics/FluxVLAData/ARM_manual_test_10Episodes_lerobotv3.0](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/ARM_manual_test_10Episodes_lerobotv3.0)                             |
 | RealRobot_AgileX_aloha  | [limxdynamics/FluxVLAData/RealRobot_AgileX_aloha_lerobot_v2](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RealRobot_AgileX_aloha_lerobot_v2)                                       |
 | RealRobot_UR3_Chem      | [limxdynamics/FluxVLAData/RealRobot_UR3_Chem_lerobot_v2](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RealRobot_UR3_Chem_lerobot_v2)                                               |
@@ -662,6 +663,32 @@ huggingface-cli download limxdynamics/FluxVLAData --repo-type dataset --include 
 ```
 
 Replace `libero_10_no_noops_lerobotv2.1` with the corresponding folder name of the dataset you want to download.
+
+For RoboDojo subtask-conditioned PI05 training and Qwen3.5 subtask prediction,
+download the LeRobot v3.0 dataset with dense subtask annotations (35 tasks,
+3,500 episodes, about 63.9 GB):
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 \
+  hf download limxdynamics/FluxVLAData \
+  --repo-type dataset \
+  --include "RoboDojo_lerobot_v3/**" \
+  --local-dir ./datasets
+```
+
+Keep the downloaded `data/`, `meta/`, and `videos/` together under
+`./datasets/RoboDojo_lerobot_v3`. Both subtask recipes already default to this
+directory; set `ROBODOJO_SUBTASK_DATA_ROOT` if the data lives elsewhere.
+Reserve sufficient space for the dataset and frame-data caches. An existing
+copy of the same annotated dataset can be reused without downloading again.
+
+The original whole-task RoboDojo recipes still default to LeRobot v2.1.
+To use this v3 data, change the frame dataset's `type` to `ParquetDatasetV3`
+as well as its `data_root_path`, retain `instruction_source='task'`, and keep
+the recipe's normalization settings. Changing only the path is insufficient.
+The simulator's `robodojo_root` points to source code/assets, not this dataset.
+See the [subtask training guide](docs/subtask_training.md) for both recipes
+and a whole-task PI05 override example.
 
 For RoboCasa GR00T training with the released 30-demo subset, download the
 dataset under `./datasets`:

@@ -13,12 +13,14 @@
 # limitations under the License.
 """Raw LLaVA examples use the portable directory layout in the READMEs."""
 
+import argparse
 import re
+import shlex
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from mmengine import Config
+from mmengine import Config, DictAction
 
 ROOT = Path(__file__).resolve().parents[2]
 LLAVA_ROOT = Path('datasets/llava665k')
@@ -35,6 +37,8 @@ RAW_CONFIGS = [
 ]
 RELATED_CONFIGS = [config for config, _ in RAW_CONFIGS] + [
     'pi05/pi05_paligemma_robotwin_all_data_full_finetune.py',
+    'pi05/pi05_paligemma_robodojo_subtask_full_finetune.py',
+    'vlm/qwen3_5_4b_robodojo_subtask_full_finetune.py',
 ]
 
 
@@ -43,7 +47,8 @@ def portable_config_environment(monkeypatch, tmp_path):
     # Test defaults on a machine with no datasets, not a developer's mounts.
     for key in ('FLUXVLA_VLM_PATH', 'FLUXVLA_VLM_PROCESSOR',
                 'FLUXVLA_VLM_TRAIN', 'FLUXVLA_VLM_VAL', 'FLUXVLA_VLM_MEDIA',
-                'ROBOCASA_DATA_ROOT', 'PI05_CHECKPOINT', 'PI05_TOKENIZER'):
+                'ROBOCASA_DATA_ROOT', 'PI05_CHECKPOINT', 'PI05_TOKENIZER',
+                'ROBODOJO_SUBTASK_DATA_ROOT', 'HF_DATASETS_CACHE'):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
 
@@ -211,3 +216,65 @@ def test_readmes_document_the_same_raw_layout(readme):
     for link in re.findall(r'\]\(([^)]+)\)', section):
         if not link.startswith(('https://', 'http://')):
             assert (ROOT / link).is_file(), link
+
+
+@pytest.mark.parametrize('document', [
+    'README.md', 'README_zh-CN.md', 'README_ja.md', 'docs/subtask_training.md'
+])
+def test_robodojo_download_layout_matches_both_training_recipes(document):
+    text = (ROOT / document).read_text()
+    assert ('https://huggingface.co/datasets/limxdynamics/FluxVLAData/'
+            'tree/main/RoboDojo_lerobot_v3') in text
+    blocks = re.findall(r'```bash\n(.*?)\n```', text, flags=re.S)
+    block = next(
+        block for block in blocks
+        if 'hf download' in block and 'RoboDojo_lerobot_v3/**' in block)
+    args = shlex.split(block.replace('\\\n', ' '))
+    assert 'HF_ENDPOINT=https://hf-mirror.com' in args
+    assert 'HF_HUB_DISABLE_XET=1' in args
+    assert args[args.index('download') + 1] == 'limxdynamics/FluxVLAData'
+    assert args[args.index('--repo-type') + 1] == 'dataset'
+    assert args[args.index('--include') + 1] == 'RoboDojo_lerobot_v3/**'
+    local_root = Path(args[args.index('--local-dir') + 1])
+    expected_root = local_root / 'RoboDojo_lerobot_v3'
+    pi05 = Config.fromfile(ROOT / 'configs/pi05/'
+                           'pi05_paligemma_robodojo_subtask_full_finetune.py')
+    source = pi05.train_dataloader.dataset.datasets[0]
+    assert source.type == 'ParquetDatasetV3'
+    assert Path(source.data_root_path[0]) == expected_root
+    qwen = Config.fromfile(
+        ROOT / 'configs/vlm/qwen3_5_4b_robodojo_subtask_full_finetune.py')
+    for loader in (qwen.train_dataloader, qwen.val_dataloader):
+        assert loader.dataset.type == 'LeRobotSubtaskDataset'
+        assert Path(loader.dataset.data_root) == expected_root
+    assert 'ROBODOJO_SUBTASK_DATA_ROOT' in text
+    assert 'ParquetDatasetV3' in text
+    assert "instruction_source='task'" in text
+    assert 'robodojo_root' in text
+
+
+def test_documented_pi05_v3_override_keeps_whole_task_training():
+    text = (ROOT / 'docs/subtask_training.md').read_text()
+    blocks = re.findall(r'```bash\n(.*?)\n```', text, flags=re.S)
+    block = next(block for block in blocks
+                 if 'pi05_paligemma_robodojo_full_finetune.py' in block)
+    args = shlex.split(block.replace('\\\n', ' '))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--cfg-options', nargs='+', action=DictAction)
+    overrides = parser.parse_args(args[args.index('--cfg-options'):])
+    path = ROOT / args[args.index('--config') + 1]
+    cfg = Config.fromfile(path)
+    original = Config.fromfile(path)
+    cfg.merge_from_dict(overrides.cfg_options)
+    source = cfg.train_dataloader.dataset.datasets[0]
+    assert source.type == 'ParquetDatasetV3'
+    assert source.data_root_path == ['./datasets/RoboDojo_lerobot_v3']
+    assert source.cache_dir == './datasets/.cache/hf-datasets'
+    assert source.instruction_source == 'task'
+    assert source.transforms == (
+        original.train_dataloader.dataset.datasets[0].transforms)
+    assert cfg.train_dataloader.dataset.dataset_statistics == (
+        original.train_dataloader.dataset.dataset_statistics)
+    assert cfg.eval == original.eval and cfg.themis == original.themis
+    assert original.train_dataloader.dataset.datasets[0].type == (
+        'ParquetDataset')

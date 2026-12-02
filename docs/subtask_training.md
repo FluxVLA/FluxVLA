@@ -6,6 +6,38 @@ It does not add a planner, harness, serving protocol, simulator changes, or
 real-robot inference integration. Existing whole-task training remains the
 default.
 
+Run all commands from the repository root. Both recipes default to
+`./datasets/RoboDojo_lerobot_v3`; use this directory or a symlink to your
+dataset. PI05 weights/tokenizer use `./checkpoints/pi05_base`, and Qwen3.5
+weights/processor use `./checkpoints/Qwen3.5-4B`. No machine-specific mount
+is required by the configs. Environment variables and `--cfg-options` can
+override these defaults, including with absolute paths for shared storage.
+
+## Download the annotated RoboDojo dataset
+
+The prepared LeRobot v3.0 dataset is available at
+[limxdynamics/FluxVLAData/RoboDojo_lerobot_v3](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RoboDojo_lerobot_v3).
+It contains 35 tasks, 3,500 episodes, 1,859,602 frames, four camera streams,
+and dense subtask annotations in episode metadata (about 63.9 GB).
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 \
+  hf download limxdynamics/FluxVLAData \
+  --repo-type dataset \
+  --include "RoboDojo_lerobot_v3/**" \
+  --local-dir ./datasets
+```
+
+Keep `data/`, `meta/`, and `videos/` together inside the downloaded directory.
+Both training recipes can then use their defaults without edits. If you
+already have this annotated dataset elsewhere, point
+`ROBODOJO_SUBTASK_DATA_ROOT` at that local copy; no redownload is required.
+Reserve sufficient free space for the dataset and frame-data caches, or
+download to a larger disk and set this environment variable accordingly.
+
+The original RoboDojo LeRobot v2.1 release remains a separate whole-task
+dataset. It does not provide the dense annotations required by these recipes.
+
 ## Annotation contract
 
 Both LeRobot 2.1 (`meta/episodes.jsonl`) and LeRobot 3
@@ -28,7 +60,8 @@ to whole-task conditioning. Repeated names are allowed; segment identity is
 positional. Set `subtask_prefix` for another annotation prefix.
 
 Metadata is read locally through JSONL/PyArrow, without creating Hugging Face
-metadata caches. Frame-data caches are separate: use `cache_dir` or
+metadata caches. Frame-data caches are separate: the PI05 recipe defaults to
+`./datasets/.cache/hf-datasets`, outside the dataset root. Use `cache_dir` or
 `HF_DATASETS_CACHE` on a writable disk with sufficient free space.
 
 ## PI05 subtask conditioning
@@ -56,9 +89,8 @@ horizon. It recomputes normalization statistics for valid subtask-local action
 chunks rather than reusing whole-episode statistics.
 
 ```bash
-cd /root/projects/FluxVLA
-export ROBODOJO_SUBTASK_DATA_ROOT=/mnt/data/oss/datasets/RoboDojo_lerobot_v3
-export HF_DATASETS_CACHE=/mnt/data/cpfs/.cache/fluxvla/hf-datasets
+export ROBODOJO_SUBTASK_DATA_ROOT=./datasets/RoboDojo_lerobot_v3
+export HF_DATASETS_CACHE=./datasets/.cache/hf-datasets
 torchrun --standalone --nproc_per_node=2 scripts/train.py \
   --config configs/pi05/pi05_paligemma_robodojo_subtask_full_finetune.py \
   --work-dir work_dirs/pi05_robodojo_subtask
@@ -93,9 +125,8 @@ Provide native Qwen3.5 weights and processor assets, either at
 `checkpoints/Qwen3.5-4B` or through `FLUXVLA_VLM_PATH`:
 
 ```bash
-cd /root/projects/FluxVLA
-export ROBODOJO_SUBTASK_DATA_ROOT=/mnt/data/oss/datasets/RoboDojo_lerobot_v3
-export FLUXVLA_VLM_PATH=/path/to/Qwen3.5-4B
+export ROBODOJO_SUBTASK_DATA_ROOT=./datasets/RoboDojo_lerobot_v3
+export FLUXVLA_VLM_PATH=./checkpoints/Qwen3.5-4B
 torchrun --standalone --nproc_per_node=2 scripts/train.py \
   --config configs/vlm/qwen3_5_4b_robodojo_subtask_full_finetune.py \
   --work-dir work_dirs/qwen3_5_4b_robodojo_subtask
@@ -105,6 +136,37 @@ Both recipes default to two samples/GPU and accumulation 1, with full-shard
 FSDP, BF16 compute, no EMA, and local JSONL logging. Qwen3.5 validation measures
 teacher-forced language loss/token accuracy, not robot task success. Other
 native Qwen3.5 sizes can use the same dataset/processor pipeline.
+
+## Reuse v3 data in existing whole-task recipes
+
+The existing whole-task RoboDojo configs still default to LeRobot v2.1 and
+`ParquetDataset`. They cannot read this v3 dataset by changing only the data
+path: also set the frame dataset's `type='ParquetDatasetV3'` and keep
+`instruction_source='task'`. This uses whole-task instructions even though
+the data also contains dense labels; it does not enable subtask training.
+
+For the existing whole-task PI05 recipe, the launch-time overrides are:
+
+```bash
+torchrun --standalone --nproc_per_node=2 scripts/train.py \
+  --config configs/pi05/pi05_paligemma_robodojo_full_finetune.py \
+  --work-dir work_dirs/pi05_robodojo_v3_whole_task \
+  --cfg-options \
+  train_dataloader.dataset.datasets.0.type=ParquetDatasetV3 \
+  'train_dataloader.dataset.datasets.0.data_root_path=[./datasets/RoboDojo_lerobot_v3]' \
+  train_dataloader.dataset.datasets.0.instruction_source=task \
+  train_dataloader.dataset.datasets.0.cache_dir=./datasets/.cache/hf-datasets
+```
+
+For other model recipes, apply the same changes to the actual frame dataset;
+the `datasets` field may be a dictionary rather than a list. Keep each
+recipe's action/state transforms and normalization settings. The uploaded
+`meta/stats.json` uses equal episode weighting rather than frame weighting;
+do not substitute its mean/std for recipe-specific transformed-action stats.
+The subtask PI05 recipe instead recomputes subtask-local statistics.
+
+Dataset paths do not replace model checkpoint paths or the simulator's
+`robodojo_root`, which points to RoboDojo source code and assets.
 
 ## CPU regression coverage
 

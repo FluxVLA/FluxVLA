@@ -569,6 +569,7 @@ tensorboard --logdir work_dirs/tensorboard
 | RoboTwin Clean          | [limxdynamics/FluxVLAData/robotwin_lerobotv2.1/robotwin_clean_lerobotv2.1](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robotwin_lerobotv2.1/robotwin_clean_lerobotv2.1)           |
 | RoboTwin Random         | [limxdynamics/FluxVLAData/robotwin_lerobotv2.1/robotwin_randomized_lerobotv2.1](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robotwin_lerobotv2.1/robotwin_randomized_lerobotv2.1) |
 | RoboDojo                | [RoboDojo-Benchmark/RoboDojo（LeRobot v2.1）](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/main/data/RoboDojo_lerobot_v21_video)                                                     |
+| RoboDojo v3 + subtasks  | [limxdynamics/FluxVLAData/RoboDojo_lerobot_v3](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RoboDojo_lerobot_v3)                                                                   |
 | ARM manual test         | [limxdynamics/FluxVLAData/ARM_manual_test_10Episodes_lerobotv3.0](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/ARM_manual_test_10Episodes_lerobotv3.0)                             |
 | RealRobot_AgileX_aloha  | [limxdynamics/FluxVLAData/RealRobot_AgileX_aloha_lerobot_v2](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RealRobot_AgileX_aloha_lerobot_v2)                                       |
 | RealRobot_UR3_Chem      | [limxdynamics/FluxVLAData/RealRobot_UR3_Chem_lerobot_v2](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RealRobot_UR3_Chem_lerobot_v2)                                               |
@@ -580,6 +581,32 @@ huggingface-cli download limxdynamics/FluxVLAData --repo-type dataset --include 
 ```
 
 `libero_10_no_noops_lerobotv2.1` を、ダウンロードしたいデータセットに対応するフォルダ名に置き換えてください。
+
+subtask 条件付き PI05 の学習や Qwen3.5 による subtask 予測には、dense
+subtask アノテーション付き LeRobot v3.0 データをダウンロードします
+（35 タスク、3,500 episode、約 63.9 GB）：
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 \
+  hf download limxdynamics/FluxVLAData \
+  --repo-type dataset \
+  --include "RoboDojo_lerobot_v3/**" \
+  --local-dir ./datasets
+```
+
+`./datasets/RoboDojo_lerobot_v3` 内の `data/`、`meta/`、`videos/` をまとめて
+保持してください。両 subtask 学習設定はこのディレクトリを既定で読み込みます。
+別の場所に保存する場合は `ROBODOJO_SUBTASK_DATA_ROOT` を設定します。
+データとフレームデータのキャッシュに十分な容量を確保してください。同じ
+アノテーション版のローカルデータがあれば、再ダウンロードは不要です。
+
+既存の全タスク RoboDojo 設定は引き続き LeRobot v2.1 を既定で使用します。
+この v3 データを使うには、フレームデータセットの `data_root_path` と
+`type='ParquetDatasetV3'` の両方を変更し、`instruction_source='task'` と
+元の正規化設定を保持します。パスだけの変更では不十分です。
+シミュレータの `robodojo_root` はソースコードとアセットの場所であり、
+このデータセットの場所には変更しません。両学習設定と全タスク PI05 の
+上書き例は [subtask 学習ガイド](docs/subtask_training.md) を参照してください。
 
 公開済みの 30 デモのサブセットで RoboCasa GR00T を学習する場合は、データセットを `./datasets` にダウンロードします：
 

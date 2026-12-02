@@ -37,7 +37,7 @@ import os
 
 model_path = os.environ.get('FLUXVLA_VLM_PATH', './checkpoints/Qwen3.5-4B')
 data_root = os.environ.get('ROBODOJO_SUBTASK_DATA_ROOT',
-                           '/mnt/data/oss/datasets/RoboDojo_lerobot_v3')
+                           './datasets/RoboDojo_lerobot_v3')
 
 model = dict(
     type='VLMWrapper',
