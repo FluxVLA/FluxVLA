@@ -77,18 +77,21 @@ FluxVLA Engine是面向具身智能落地应用的全链路一体化工程平台
 
 #### RoboDojo
 
-RoboDojo 完整评测覆盖 42 个基准任务：30 个独立任务各进行 50 次试验；12 个泛化任务各包含 25 次标准布局和 25 次随机布局试验。因此，每个模型共评测 2,100 个 episode。指标格式为：进度分数 / 成功率（%）。模型按平均进度分数升序排列。
+RoboDojo 完整评测覆盖 42 个基准任务：30 个独立任务各进行 50 次试验；12 个泛化任务各包含 25 次标准布局和 25 次随机布局试验。因此，每个模型在每个随机种子下共评测 2,100 个 episode。指标格式为：进度分数 / 成功率（%）。平均值对泛化（Gen-Std 与 Gen-Rand 的均值）、精度、长时程、记忆和开放任务等权平均。
 
-| 模型                  |                                                                                                                                     平均 | 标准泛化（Gen-Std） | 随机泛化（Gen-Rand） |           精度 |         长时程 |         记忆 |     开放任务 |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------: | ------------------: | -------------------: | -------------: | -------------: | -----------: | -----------: |
-| FluxVLA(Cosmos3-Nano) |                   [3.03 / 0.93%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/cosmos3_nano_robodojo_full_finetune_bs2048) |        3.95 / 1.33% |         1.20 / 0.67% |   2.29 / 0.00% |   8.74 / 2.75% | 1.23 / 0.67% | 0.30 / 0.25% |
-| FluxVLA(GR00T N1.7)   | [3.08 / 1.45%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robodojo_full_finetune_freeze_vlm_bs256) |        6.52 / 4.33% |         0.85 / 0.33% |   2.11 / 0.50% |   6.19 / 1.50% | 3.13 / 2.67% | 0.30 / 0.25% |
-| FluxVLA(DiT4DiT)      |                         [4.84 / 2.45%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/dit4dit_robodojo_full_finetune_bs128) |        5.67 / 3.33% |         0.83 / 0.00% |   4.49 / 0.00% |  12.17 / 6.50% | 2.45 / 2.33% | 1.83 / 1.75% |
-| FluxVLA(SmolVLA)      |                         [5.29 / 2.98%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/smolvla_robodojo_full_finetune_bs512) |        8.15 / 5.33% |         0.30 / 0.00% |   8.70 / 4.50% |   8.89 / 4.75% | 3.97 / 2.33% | 0.67 / 0.67% |
-| FluxVLA(FastWAM)      |                          [5.29 / 2.97%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/fastwam_robodojo_full_finetune_bs32) |        7.07 / 3.67% |         0.52 / 0.33% |   3.96 / 0.25% |  14.99 / 9.50% | 2.95 / 2.33% | 0.78 / 0.75% |
-| FluxVLA(GR00T N1.5)   |                  [5.50 / 3.17%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_eagle_3b_robodojo_full_finetune_bs640) |        6.48 / 3.33% |         1.62 / 0.67% |   2.38 / 0.00% |  15.36 / 9.25% | 5.48 / 4.33% | 0.25 / 0.25% |
-| FluxVLA(PI0)          |                   [5.96 / 3.37%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robodojo_full_finetune_bs256) |       13.05 / 9.67% |         0.78 / 0.00% |   7.62 / 4.00% |  11.76 / 6.00% | 3.52 / 2.00% | 0.00 / 0.00% |
-| FluxVLA(PI0.5)        |                 [13.61 / 8.83%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robodojo_full_finetune_bs256) |      22.65 / 16.00% |         6.25 / 2.33% | 18.28 / 10.25% | 28.04 / 18.75% | 5.10 / 4.00% | 2.20 / 2.00% |
+| 模型                  |                                                                                                                                     平均 | 标准泛化（Gen-Std） | 随机泛化（Gen-Rand） |           精度 |         长时程 |           记忆 |     开放任务 |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------: | ------------------: | -------------------: | -------------: | -------------: | -------------: | -----------: |
+| FluxVLA(VPP2)         |                                                                              [39.62 / 32.56%](https://huggingface.co/Haodong082399/VPP2) |      52.21 / 46.56% |       19.92 / 11.22% | 43.28 / 35.58% | 56.60 / 37.08% | 57.98 / 57.56% | 4.19 / 3.67% |
+| FluxVLA(Cosmos3-Nano) |                   [3.03 / 0.93%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/cosmos3_nano_robodojo_full_finetune_bs2048) |        3.95 / 1.33% |         1.20 / 0.67% |   2.29 / 0.00% |   8.74 / 2.75% |   1.23 / 0.67% | 0.30 / 0.25% |
+| FluxVLA(GR00T N1.7)   | [3.08 / 1.45%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robodojo_full_finetune_freeze_vlm_bs256) |        6.52 / 4.33% |         0.85 / 0.33% |   2.11 / 0.50% |   6.19 / 1.50% |   3.13 / 2.67% | 0.30 / 0.25% |
+| FluxVLA(DiT4DiT)      |                         [4.84 / 2.45%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/dit4dit_robodojo_full_finetune_bs128) |        5.67 / 3.33% |         0.83 / 0.00% |   4.49 / 0.00% |  12.17 / 6.50% |   2.45 / 2.33% | 1.83 / 1.75% |
+| FluxVLA(SmolVLA)      |                         [5.29 / 2.98%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/smolvla_robodojo_full_finetune_bs512) |        8.15 / 5.33% |         0.30 / 0.00% |   8.70 / 4.50% |   8.89 / 4.75% |   3.97 / 2.33% | 0.67 / 0.67% |
+| FluxVLA(FastWAM)      |                          [5.29 / 2.97%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/fastwam_robodojo_full_finetune_bs32) |        7.07 / 3.67% |         0.52 / 0.33% |   3.96 / 0.25% |  14.99 / 9.50% |   2.95 / 2.33% | 0.78 / 0.75% |
+| FluxVLA(GR00T N1.5)   |                  [5.50 / 3.17%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_eagle_3b_robodojo_full_finetune_bs640) |        6.48 / 3.33% |         1.62 / 0.67% |   2.38 / 0.00% |  15.36 / 9.25% |   5.48 / 4.33% | 0.25 / 0.25% |
+| FluxVLA(PI0)          |                   [5.96 / 3.37%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robodojo_full_finetune_bs256) |       13.05 / 9.67% |         0.78 / 0.00% |   7.62 / 4.00% |  11.76 / 6.00% |   3.52 / 2.00% | 0.00 / 0.00% |
+| FluxVLA(PI0.5)        |                 [13.61 / 8.83%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robodojo_full_finetune_bs256) |      22.65 / 16.00% |         6.25 / 2.33% | 18.28 / 10.25% | 28.04 / 18.75% |   5.10 / 4.00% | 2.20 / 2.00% |
+
+VPP2 使用公开发布的 `joint2b_s100000` checkpoint，结果为环境随机种子 0、1、2 的均值（共 6,300 次试验）。其平均成功率为 **32.56% ± 0.32 个百分点**（总体标准差）；详见[验证结果](docs/vpp2.md#validation-results)。
 
 #### RoboTwin
 
@@ -96,20 +99,23 @@ RoboDojo 完整评测覆盖 42 个基准任务：30 个独立任务各进行 50 
 
 我们使用 RoboTwin 官方脚本评测，在 Clean（Easy）和 Random（Hard）两种设置下，每个任务各评测 100 个 episode。所有报告结果均使用相同的评测 seed（`0`），而非多个 seed 的平均值。提供的配置使用 `unseen` 指令。分数为成功率（%）；`Average` 是 Clean 和 Random 的均值，并链接至模型 checkpoint。
 
-| Model               |     Clean |    Random |                                                                                                                         Average |
-| ------------------- | --------: | --------: | ------------------------------------------------------------------------------------------------------------------------------: |
-| FluxVLA(PI0)        |     68.26 |     67.76 |        [68.01](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robotwin_all_data_full_finetune_bs128) |
-| FluxVLA(Cosmos3)    |     82.40 |     77.96 |        [80.18](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/cosmos3_nano_robotwin_all_data_full_finetune_bs1024) |
-| FluxVLA(PI0.5)      |     81.04 |     83.56 |       [82.30](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robotwin_all_data_full_finetune_bs128) |
-| FluxVLA(SmolVLA)    |     87.02 |     85.88 |              [86.45](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/smolvla_robotwin_all_data_full_finetune_bs512) |
-| FluxVLA(GR00T N1.5) |     89.34 |     88.34 |       [88.84](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_eagle_3b_robotwin_all_data_full_finetune_bs128) |
-| FluxVLA(GR00T N1.7) |     88.70 |     89.14 | [88.92](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robotwin_all_data_full_finetune_bs256) |
-| FluxVLA(DiT4DiT)    |     90.78 |     89.54 |              [90.16](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/dit4dit_robotwin_all_data_full_finetune_bs256) |
-| FluxVLA(FastWAM)    | **90.86** | **89.96** |          [**90.41**](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/fastwam_robotwin_all_data_full_finetune_bs256) |
+| Model                    |     Clean |    Random |                                                                                                                                  Average |
+| ------------------------ | --------: | --------: | ---------------------------------------------------------------------------------------------------------------------------------------: |
+| FluxVLA(PI0)             |     68.26 |     67.76 |                 [68.01](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robotwin_all_data_full_finetune_bs128) |
+| FluxVLA(Cosmos3)         |     82.40 |     77.96 |                 [80.18](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/cosmos3_nano_robotwin_all_data_full_finetune_bs1024) |
+| FluxVLA(PI0.5)           |     81.04 |     83.56 |                [82.30](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robotwin_all_data_full_finetune_bs128) |
+| FluxVLA(SmolVLA)         |     87.02 |     85.88 |                       [86.45](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/smolvla_robotwin_all_data_full_finetune_bs512) |
+| FluxVLA(PI0.5, SLA init) |     86.34 |     86.92 | [86.63](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robotwin_sla_pretrained_all_data_full_finetune_bs256) |
+| FluxVLA(GR00T N1.5)      |     89.34 |     88.34 |                [88.84](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_eagle_3b_robotwin_all_data_full_finetune_bs128) |
+| FluxVLA(GR00T N1.7)      |     88.70 |     89.14 |          [88.92](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robotwin_all_data_full_finetune_bs256) |
+| FluxVLA(DiT4DiT)         |     90.78 |     89.54 |                       [90.16](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/dit4dit_robotwin_all_data_full_finetune_bs256) |
+| FluxVLA(FastWAM)         | **90.86** | **89.96** |                   [**90.41**](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/fastwam_robotwin_all_data_full_finetune_bs256) |
 
 ## 📢 最新动态
 
 **\[2026/11/10\]** 🔥 FluxVLA 现已集成 [RLinf](https://github.com/RLinf/RLinf) 同步 PPO/GAE 强化学习后端，支持 PI0.5 在 LIBERO-10 和 RoboTwin 上进行 RL 训练，以及 SmolVLA 在 LIBERO-10 上进行 RL 训练。安装、训练、评测、断点续训和 checkpoint 导出说明详见 [RLinf 集成指南](docs/rlinf.md)。
+
+**\[2026/11/05\]** 🔥 现已支持 VPP2。
 
 **\[2026/10/27\]** 🔥 现已支持 RoboTwin 评测。
 
@@ -563,6 +569,7 @@ tensorboard --logdir work_dirs/tensorboard
 | RoboTwin Clean          | [limxdynamics/FluxVLAData/robotwin_lerobotv2.1/robotwin_clean_lerobotv2.1](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robotwin_lerobotv2.1/robotwin_clean_lerobotv2.1)           |
 | RoboTwin Random         | [limxdynamics/FluxVLAData/robotwin_lerobotv2.1/robotwin_randomized_lerobotv2.1](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robotwin_lerobotv2.1/robotwin_randomized_lerobotv2.1) |
 | RoboDojo                | [RoboDojo-Benchmark/RoboDojo（LeRobot v2.1）](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/main/data/RoboDojo_lerobot_v21_video)                                                     |
+| RoboDojo v3 + subtasks  | [limxdynamics/FluxVLAData/RoboDojo_lerobot_v3](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RoboDojo_lerobot_v3)                                                                   |
 | ARM manual test         | [limxdynamics/FluxVLAData/ARM_manual_test_10Episodes_lerobotv3.0](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/ARM_manual_test_10Episodes_lerobotv3.0)                             |
 | RealRobot_AgileX_aloha  | [limxdynamics/FluxVLAData/RealRobot_AgileX_aloha_lerobot_v2](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RealRobot_AgileX_aloha_lerobot_v2)                                       |
 | RealRobot_UR3_Chem      | [limxdynamics/FluxVLAData/RealRobot_UR3_Chem_lerobot_v2](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/RealRobot_UR3_Chem_lerobot_v2)                                               |
@@ -574,6 +581,29 @@ huggingface-cli download limxdynamics/FluxVLAData --repo-type dataset --include 
 ```
 
 将 `libero_10_no_noops_lerobotv2.1` 替换为其他数据集对应的文件夹名即可下载。
+
+如需训练 subtask 条件的 PI05，或训练 Qwen3.5 预测 subtask，下载带 dense
+subtask 标注的 LeRobot v3.0 数据（35 个任务、3,500 个 episode，约 63.9 GB）：
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 \
+  hf download limxdynamics/FluxVLAData \
+  --repo-type dataset \
+  --include "RoboDojo_lerobot_v3/**" \
+  --local-dir ./datasets
+```
+
+保留 `./datasets/RoboDojo_lerobot_v3` 下完整的 `data/`、`meta/`、`videos/`
+结构。两份 subtask 训练配置已经默认读取此目录；数据放在其他位置时，设置
+`ROBODOJO_SUBTASK_DATA_ROOT` 即可。请为数据及帧数据缓存预留足够空间；
+已有相同标注版本的本地数据可以直接复用，无需重新下载。
+
+原有全任务 RoboDojo 配置仍默认使用 LeRobot v2.1。改用此 v3 数据时，除
+`data_root_path` 外，还需将帧数据集的 `type` 改为 `ParquetDatasetV3`，保留
+`instruction_source='task'` 和原配置的归一化设置，不能只改路径。
+仿真环境的 `robodojo_root` 指向源码和资产，不是此数据集，不能一并替换。
+两份训练配置及全任务 PI05 的覆盖参数示例见
+[subtask 训练指南](docs/subtask_training.md)。
 
 如需用已发布的 30 条演示子集训练 RoboCasa GR00T，将数据集下载到 `./datasets`：
 
@@ -922,6 +952,7 @@ huggingface-cli download limxdynamics/FluxVLAData --repo-type dataset --include 
 | PI0_base                 | 3B   | [🤗 Hugging Face](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_base)                                             |
 | PI0 RoboCasa（全量数据） | 3B   | [🤗 Hugging Face](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robocasa_full_data_full_finetune_bs256) |
 | PI05_base                | 3B   | [🤗 Hugging Face](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_base)                                            |
+| SLA_base                 | 3B   | [🤗 Hugging Face](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/sla_base)                                             |
 | PI05_libero              | 3B   | [🤗 Hugging Face](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_libero)                                          |
 | SmolVLA                  | 450M | [🤗 Hugging Face](https://huggingface.co/lerobot/smolvla_base)                                                                      |
 
@@ -929,6 +960,13 @@ Pi05 LLaVA SFT 或混训需要将基础权重和 tokenizer 一起下载到配置
 
 ```bash
 hf download limxdynamics/FluxVLAEngine --include "pi05_base/*" \
+  --local-dir ./checkpoints
+```
+
+要以 SLA 预训练权重初始化 PI0.5，下载 `sla_base`（同时包含权重和 tokenizer）：
+
+```bash
+hf download limxdynamics/FluxVLAEngine --include "sla_base/*" \
   --local-dir ./checkpoints
 ```
 
@@ -1100,6 +1138,8 @@ huggingface-cli download openai/clip-vit-base-patch32 --local-dir ./checkpoints/
 </p>
 
 ## 使用方式
+
+VPP2 通过 FluxVLA 原生服务端和 FluxThemis 评测客户端支持公开发布的 RoboDojo checkpoint。环境配置、推理和三种子评测详见 [VPP2 指南](docs/vpp2.md)，结果与评测覆盖范围详见[验证结果](docs/vpp2.md#validation-results)。
 
 <details>
 <summary><b>本地调试</b></summary>
