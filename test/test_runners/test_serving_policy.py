@@ -397,6 +397,7 @@ def test_invalid_stop_is_still_a_protocol_error(policy_config, monkeypatch,
 
 
 @pytest.mark.parametrize('agent_completion', [False, True])
+@pytest.mark.themis
 def test_stop_at256_saves_artifacts_and_runs_all_ten_episodes(
         policy_config, monkeypatch, tmp_path, agent_completion):
     pytest.importorskip('fluxthemis')
@@ -531,6 +532,7 @@ def test_stop_at256_saves_artifacts_and_runs_all_ten_episodes(
 
 
 @pytest.mark.parametrize('recover', [True, False])
+@pytest.mark.themis
 def test_ten_episode_completion_loop_through_ordinary_themis_client(
         policy_config, monkeypatch, tmp_path, recover):
     pytest.importorskip('fluxthemis')
@@ -733,6 +735,7 @@ def test_stateful_server_cannot_round_robin_controller_state():
     assert plain.server_mode == 'stateless'
 
 
+@pytest.mark.themis
 def test_ordinary_themis_client_round_trip(policy_config):
     pytest.importorskip('fluxthemis')
     from fluxthemis.model_clients.fluxvla_policy import FluxVLAPolicyClient
@@ -781,6 +784,7 @@ def test_ordinary_themis_client_round_trip(policy_config):
 
 @pytest.mark.parametrize('mode, enabled', [('stateless', True),
                                            ('stateful', False)])
+@pytest.mark.themis
 def test_themis_rejects_mismatched_server_instead_of_ignoring_planner(
         mode, enabled):
     pytest.importorskip('fluxthemis')
@@ -801,6 +805,7 @@ def test_themis_rejects_mismatched_server_instead_of_ignoring_planner(
 
 @pytest.mark.parametrize('terminated, success', [(False, True), (False, False),
                                                  (True, True), (True, False)])
+@pytest.mark.themis
 def test_native_robodojo_forwards_terminal_success_not_score(
         monkeypatch, terminated, success):
     pytest.importorskip('fluxthemis')
@@ -830,6 +835,7 @@ def test_native_robodojo_forwards_terminal_success_not_score(
 
 
 @pytest.mark.parametrize('terminal_success', [True, False])
+@pytest.mark.themis
 def test_robodojo_reset_through_policy_until_native_episode_end(
         policy_config, monkeypatch, terminal_success):
     pytest.importorskip('fluxthemis')

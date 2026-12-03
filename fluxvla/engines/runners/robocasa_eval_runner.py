@@ -20,14 +20,13 @@ import os
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import imageio
 import numpy as np
 import torch
 import torch.distributed as dist
 import tqdm
-from safetensors.torch import load_file
 
 from fluxvla.engines.utils import initialize_overwatch
 from fluxvla.engines.utils.torch_utils import set_seed_everywhere
@@ -50,7 +49,7 @@ class RobocasaEvalRunner(BaseEvalRunner):
         dataset: Evaluation dataset config.
         denormalize_action: Action denormalization transform config.
         requires_dataset_stats: Whether missing dataset statistics should fail
-            runner construction. Disable this for policies that directly emit
+            evaluation setup. Disable this for policies that directly emit
             native RoboCasa actions.
         model_build_device: Optional device passed to the eval model config
             before construction. API-hosted policies can use ``cpu``.
@@ -125,117 +124,10 @@ class RobocasaEvalRunner(BaseEvalRunner):
                  result_output_dir: Optional[str] = None,
                  result_gpu_id: Optional[int] = None,
                  **kwargs):
-        from fluxvla.engines import (build_dataset_from_cfg,
-                                     build_transform_from_cfg,
-                                     build_vla_from_cfg)
-
         super().__init__(**kwargs)
         self.set_common_eval_attrs(cfg, seed, ckpt_path, model_family,
                                    mixed_precision_dtype,
                                    enable_mixed_precision_training)
-        if (model_build_device is not None
-                and str(model_build_device).startswith('cuda')
-                and torch.cuda.is_available()):
-            torch.cuda.set_device(self.device_id)
-
-        # Build model.
-        model_cfg = self.prepare_eval_model_cfg(
-            cfg,
-            model_build_device=model_build_device,
-            model_build_dtype=model_build_dtype)
-        self.vla = build_vla_from_cfg(model_cfg).eval()
-
-        # Load checkpoint weights.
-        if ckpt_path is not None:
-            assert Path(ckpt_path).exists(), \
-                f'Checkpoint not found: {ckpt_path}'
-
-            # Support checkpoint directories, single safetensors, and .pt
-            # files.
-            if os.path.isdir(ckpt_path):
-                # Directory path: merge all sharded safetensors files.
-                overwatch.info(
-                    f'Loading checkpoint from directory: {ckpt_path}')
-                state_dict = dict()
-                safetensors_files = sorted([
-                    f for f in os.listdir(ckpt_path)
-                    if f.endswith('.safetensors') and f.startswith('model-')
-                ])
-                if not safetensors_files:
-                    raise FileNotFoundError(
-                        f'No model-*.safetensors files found in {ckpt_path}')
-                for file in safetensors_files:
-                    file_path = os.path.join(ckpt_path, file)
-                    overwatch.info(f'  Loading {file}...')
-                    state_dict.update(load_file(file_path, device='cpu'))
-                overwatch.info(
-                    f'Loaded {len(safetensors_files)} safetensors files')
-            elif ckpt_path.endswith('.safetensors'):
-                # Single safetensors file.
-                state_dict = load_file(ckpt_path, device='cpu')
-            else:
-                # PyTorch checkpoint.
-                checkpoint = torch.load(ckpt_path, map_location='cpu')
-                state_dict = checkpoint.get('model', checkpoint)
-
-            # Apply name_mapping only when the checkpoint uses source prefixes.
-            # This is needed for official checkpoints such as GR00T-N1.5-3B.
-            # name_mapping is usually defined in cfg.model, not
-            # cfg.inference_model.
-            #
-            # Detection rules:
-            # - official GR00T-N1.5-3B uses source prefixes and needs mapping
-            # - FluxVLA-trained checkpoints already use model-native prefixes
-            # This keeps PI0.5, LIBERO, and fine-tuned GR00T paths compatible.
-            checkpoint_model_cfg = (
-                cfg.model if hasattr(cfg, 'model') else cfg.inference_model)
-            if ('name_mapping' in checkpoint_model_cfg
-                    and checkpoint_model_cfg['name_mapping']):
-                # model_cfg.name_mapping keys are model-native prefixes, while
-                # values are external checkpoint source prefixes. Fine-tuned
-                # checkpoints are already native and must not be remapped.
-                def _has_prefix(key: str, prefix: str) -> bool:
-                    return key == prefix or key.startswith(f'{prefix}.')
-
-                model_prefixes = list(
-                    checkpoint_model_cfg['name_mapping'].keys())
-                ckpt_prefixes = list(
-                    checkpoint_model_cfg['name_mapping'].values())
-                has_native_keys = any(
-                    any(_has_prefix(k, p) for k in state_dict.keys())
-                    for p in model_prefixes)
-                needs_mapping = any(
-                    any(_has_prefix(k, p) for k in state_dict.keys())
-                    for p in ckpt_prefixes) and not has_native_keys
-
-                if needs_mapping:
-                    overwatch.info(
-                        'Detected checkpoint with external key format, '
-                        'applying name_mapping...')
-                    mapped_state_dict = {}
-                    for model_key, ckpt_key in \
-                            checkpoint_model_cfg['name_mapping'].items():
-                        for k, v in state_dict.items():
-                            if _has_prefix(k, ckpt_key):
-                                new_key = model_key + k[len(ckpt_key):]
-                                mapped_state_dict[new_key] = v
-                    state_dict = mapped_state_dict
-                    overwatch.info(
-                        f'Applied name_mapping: {len(state_dict)} keys after '
-                        f'mapping')
-                else:
-                    overwatch.info('Checkpoint already in native format, '
-                                   'skipping name_mapping')
-
-            # Handle shared tensors (e.g., embed_tokens and lm_head in GR00T)
-            from fluxvla.engines.utils.checkpoint_utils import \
-                handle_shared_tensors
-            state_dict = handle_shared_tensors(state_dict,
-                                               self.vla.state_dict(),
-                                               overwatch)
-
-            self.vla.load_state_dict(state_dict, strict=True)
-
         self.output_dir = (
             str(Path(output_dir).expanduser().resolve())
             if output_dir is not None else None)
@@ -245,75 +137,9 @@ class RobocasaEvalRunner(BaseEvalRunner):
         self.model_build_device = model_build_device
         self.model_build_dtype = self._resolve_model_build_dtype(
             model_build_dtype)
-        work_dir = (
-            Path(self.ckpt_path).resolve().parent.parent
-            if self.ckpt_path is not None else None)
-
-        # Statistics can come from an explicit path, a default file, or groups.
-        if norm_stats_path is not None and self.grouped_norm_stats:
-            raise ValueError('norm_stats_path cannot be used together with '
-                             'grouped_norm_stats')
-
-        if self.grouped_norm_stats:
-            assert work_dir is not None, (
-                'grouped_norm_stats requires a checkpoint-relative work '
-                'directory.')
-            assert len(self.norm_stats_group_names) == len(task_list), (
-                'norm_stats_group_names must have the same length as '
-                'task_list')
-            self._stats_full_by_group: Dict[str, dict] = {}
-            self._denorm_by_group: Dict[str, Any] = {}
-            for g in sorted(set(self.norm_stats_group_names)):
-                gpath = work_dir / f'dataset_statistics_{g}.json'
-                assert gpath.is_file(), (
-                    f'[grouped_norm_stats] missing {gpath}. Grouped training '
-                    f'should create it via save_grouped_dataset_statistics')
-                with open(gpath, 'r', encoding='utf-8') as f:
-                    self._stats_full_by_group[g] = json.load(f)
-                assert unnorm_key in self._stats_full_by_group[g], (
-                    f'{gpath} does not contain unnorm_key={unnorm_key!r}')
-            for g in self._stats_full_by_group:
-                da_cfg = copy.deepcopy(denormalize_action)
-                da_cfg['norm_stats'] = self._stats_full_by_group[g]
-                self._denorm_by_group[g] = build_transform_from_cfg(da_cfg)
-            first_g = self.norm_stats_group_names[0]
-            data_stat_path = str(work_dir /
-                                 f'dataset_statistics_{first_g}.json')
-            dataset['norm_stats'] = data_stat_path
-            dataset['unnorm_key'] = unnorm_key
-            self.dataset = build_dataset_from_cfg(dataset)
-            self.denormalize_action = self._denorm_by_group[first_g]
-        else:
-            data_stat_path = (
-                str(Path(norm_stats_path).expanduser().resolve())
-                if norm_stats_path is not None else
-                os.path.join(work_dir, 'dataset_statistics.json')
-                if work_dir is not None else None)
-            if self.requires_dataset_stats:
-                assert data_stat_path is not None, (
-                    'norm_stats_path or ckpt_path is required for this '
-                    'RoboCasa evaluation config.')
-            if data_stat_path is not None:
-                assert os.path.exists(data_stat_path), \
-                    f'dataset_statistics.json not found at {data_stat_path}'
-            denormalize_action['norm_stats'] = data_stat_path
-            dataset['norm_stats'] = data_stat_path
-            dataset['unnorm_key'] = unnorm_key
-            self.dataset = build_dataset_from_cfg(dataset)
-            self.denormalize_action = build_transform_from_cfg(
-                denormalize_action)
-
-        if model_family == 'groot' and hasattr(self.dataset, 'transforms'):
-            transform_names = [
-                t.__class__.__name__ for t in self.dataset.transforms
-            ]
-            if 'PreparePromptWithState' in transform_names:
-                raise RuntimeError(
-                    'GR00T RoboCasa eval must not use PreparePromptWithState. '
-                    'That is the PI0.5 text-state prompt and will make this '
-                    f'evaluation invalid. Current transforms: '
-                    f'{transform_names}')
-
+        self.dataset_cfg = copy.deepcopy(dataset)
+        self.denormalize_action_cfg = copy.deepcopy(denormalize_action)
+        self.norm_stats_path = norm_stats_path
         self.eval_chunk_size = int(eval_chunk_size)
         if self.eval_chunk_size <= 0:
             raise ValueError('eval_chunk_size must be positive, got '
@@ -340,14 +166,6 @@ class RobocasaEvalRunner(BaseEvalRunner):
             if result_output_dir is not None else None)
         self.result_gpu_id = (
             self.device_id if result_gpu_id is None else int(result_gpu_id))
-
-        # Attach norm_stats to the model for heads that consume them.
-        if self.grouped_norm_stats:
-            first_g = self.norm_stats_group_names[0]
-            self.vla.norm_stats = self._stats_full_by_group[first_g]
-        elif data_stat_path is not None and os.path.isfile(data_stat_path):
-            with open(data_stat_path, 'r') as f:
-                self.vla.norm_stats = json.load(f)
 
     @staticmethod
     def _normalize_seed(seed: int) -> int:
@@ -431,35 +249,15 @@ class RobocasaEvalRunner(BaseEvalRunner):
         torch.cuda.manual_seed_all(seed)
 
     def run_setup(self):
-        """Initialize model placement and state."""
-        set_seed_everywhere(self.seed)
-        # Keep CUDA collectives rank-local even when the API-backed model is
-        # intentionally built and executed on CPU.
+        """Prepare the device, then create the inference runtime once."""
+        if getattr(self, '_eval_setup_done', False):
+            return
+        # Collectives remain rank-local even for API models on CPU.
         if torch.cuda.is_available():
             torch.cuda.set_device(self.device_id)
-        self.vla.eval()
-        self.vla.freeze_vision_backbone = True
-        self.vla.freeze_llm_backbone = True
-        self.vla.freeze_projector = True
-        self.vla.freeze_vlm_backbone = True
-        if self.model_build_device == 'cpu':
-            self.vla.to(device='cpu')
-            return
-
-        # Preserve the historical checkpoint-evaluation behavior unless the
-        # config explicitly requests a construction-time device or dtype.
-        # ``enable_mixed_precision_training`` controls autocast below; it must
-        # not implicitly cast every model parameter to BF16 because some
-        # policies intentionally keep selected flow modules in FP32.
-        if self.model_build_device is None and self.model_build_dtype is None:
-            self.vla.cuda(self.device_id)
-            return
-
-        target_device = self.model_build_device or self.device_id
-        to_kwargs = dict(device=target_device)
-        if self.model_build_dtype is not None:
-            to_kwargs['dtype'] = self.model_build_dtype
-        self.vla.to(**to_kwargs)
+        self.setup_eval_runtime()
+        # Preserve the post-construction RNG state of legacy evaluation.
+        set_seed_everywhere(self.seed)
 
     @staticmethod
     def _format_duration(seconds: float) -> str:

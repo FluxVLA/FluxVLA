@@ -11,63 +11,85 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Startup-time assembly of native evaluation predictors.
+"""Setup-time loading and assembly of native evaluation runtimes.
 
-The legacy model/checkpoint loaders remain unchanged. Once loaded, their
-components are composed here, not by an eval runner or its rollout loop.
-Only this construction boundary reads the top-level policy configuration.
+Runner construction stores configuration only. Each backend prepares its
+device/environment before invoking the same runtime construction boundary.
+Policy configuration is resolved here, never in simulator rollout loops.
 """
 
 from pathlib import Path
 
 from fluxvla.policies.eval_io import (LiberoInferenceIO, RobocasaInferenceIO,
                                       RobotwinInferenceIO)
-from fluxvla.policies.runtime import (DeferredPredictor,
-                                      build_action_predictor, copy_options,
+from fluxvla.policies.runtime import (build_action_predictor, copy_options,
                                       predictor_fingerprint,
                                       resolve_policy_options)
 
 
-def build_eval_predictor(runner, options=None, init_args=None):
-    """Wrap already loaded inference components; never build a second VLA."""
-    options = options or {}
-    args = init_args or {}
-    kind = runner.inference_backend
-    common = dict(
+def _common_io_settings(runner, unnorm_key, init_args):
+    return dict(
         vla=runner.vla,
         dataset=runner.dataset,
         denormalize_action=runner.denormalize_action,
         execute_horizon=runner.eval_chunk_size,
-        unnorm_key=(runner.task_suite_name
-                    if kind == 'libero' else runner.unnorm_key),
+        unnorm_key=unnorm_key,
         mixed_precision_dtype=runner.mixed_precision_dtype,
         enable_mixed_precision=(
-            runner.enable_mixed_precision_training and
-            args.get('model_build_device',
-                     getattr(runner, 'model_build_device', None)) != 'cpu'))
-    if kind == 'libero':
-        composed = any(
-            options.get(key) is not None
-            for key in ('policy', 'observation_adapter'))
-        io = LiberoInferenceIO(
-            **common,
-            norm_stats_key=runner.norm_stats_key,
-            controller_use_delta=getattr(runner, 'controller_use_delta', None),
-            num_inference_steps=runner.num_inference_steps,
-            inference_seed=runner.inference_seed,
-            prefetch_observations=runner.preprocess_every_step
-            and not composed,
-            record_history=composed)
-    elif kind == 'robocasa':
-        grouped = runner.grouped_norm_stats
-        io = RobocasaInferenceIO(
-            **common,
-            group_names=runner.norm_stats_group_names,
-            group_stats=runner._stats_full_by_group if grouped else None,
-            group_denormalizers=runner._denorm_by_group if grouped else None)
-    else:
-        raise ValueError(f'Unsupported evaluation backend: {kind}')
+            runner.enable_mixed_precision_training and init_args.get(
+                'model_build_device',
+                getattr(runner, 'model_build_device', None)) != 'cpu'))
+
+
+def _libero_io(runner, options, init_args):
+    composed = any(
+        options.get(key) is not None
+        for key in ('policy', 'observation_adapter'))
+    return LiberoInferenceIO(
+        **_common_io_settings(runner, runner.task_suite_name, init_args),
+        norm_stats_key=runner.norm_stats_key,
+        controller_use_delta=getattr(runner, 'controller_use_delta', None),
+        num_inference_steps=runner.num_inference_steps,
+        inference_seed=runner.inference_seed,
+        prefetch_observations=runner.preprocess_every_step and not composed,
+        record_history=composed)
+
+
+def _robocasa_io(runner, options, init_args):
+    grouped = runner.grouped_norm_stats
+    return RobocasaInferenceIO(
+        **_common_io_settings(runner, runner.unnorm_key, init_args),
+        group_names=runner.norm_stats_group_names,
+        group_stats=runner._stats_full_by_group if grouped else None,
+        group_denormalizers=runner._denorm_by_group if grouped else None)
+
+
+_IO_FACTORIES = {'libero': _libero_io, 'robocasa': _robocasa_io}
+
+
+def build_eval_predictor(runner, options=None, init_args=None):
+    """Compatibility assembly for components that are already loaded."""
+    options = options or {}
+    factory = _IO_FACTORIES[runner.inference_backend]
+    io = factory(runner, options, init_args or {})
     return build_action_predictor(io, **options)
+
+
+def build_libero_runtime(runner, options):
+    from .evaluation_loaders import load_libero_components, place_libero_model
+
+    load_libero_components(runner)
+    place_libero_model(runner)
+    return build_eval_predictor(runner, options)
+
+
+def build_robocasa_runtime(runner, options):
+    from .evaluation_loaders import (load_robocasa_components,
+                                     place_robocasa_model)
+
+    load_robocasa_components(runner)
+    place_robocasa_model(runner)
+    return build_eval_predictor(runner, options)
 
 
 def build_robotwin_model(cfg, settings, options=None):
@@ -136,26 +158,70 @@ def resolve_robotwin_settings(usr_args):
     return cfg, settings, options, key
 
 
-def _deferred_robotwin_predictor(args, options):
-    # The adapter must choose CUDA/Warp/Vulkan settings before loading models.
-    names = ('ckpt_path', 'dataset', 'denormalize_action', 'eval_chunk_size',
-             'unnorm_key', 'mixed_precision_dtype',
-             'enable_mixed_precision_training', 'norm_stats_path',
-             'max_episode_steps', 'enable_model_dtype_cast')
-    settings = {name: args[name] for name in names if name in args}
-    settings = copy_options(settings)
-    cfg = args['cfg']
+def build_robotwin_runtime(runner, options):
+    settings = dict(
+        ckpt_path=runner.ckpt_path,
+        dataset=copy_options(runner.dataset_cfg),
+        denormalize_action=copy_options(runner.denormalize_action_cfg),
+        eval_chunk_size=runner.eval_chunk_size,
+        unnorm_key=runner.unnorm_key,
+        device=f'cuda:{runner.device_id}',
+        mixed_precision_dtype=runner.mixed_precision_dtype,
+        enable_mixed_precision_training=runner.enable_mixed_precision_training,
+        norm_stats_path=runner.norm_stats_path,
+        max_episode_steps=runner.max_episode_steps,
+        enable_model_dtype_cast=runner.enable_model_dtype_cast)
+    model = build_robotwin_model(runner.cfg, settings, options)
+    model.fingerprint = predictor_fingerprint(options)
+    runner.vla = model.vla
+    runner.dataset = model.dataset
+    runner.denormalize_action = model.denormalize_action
+    return model
 
-    def construct(device):
-        return build_robotwin_model(cfg,
-                                    dict(settings, device=device or 'cuda:0'),
-                                    options)
 
-    return DeferredPredictor(construct, predictor_fingerprint(options))
+EVAL_RUNTIME_FACTORIES = {
+    'libero': build_libero_runtime,
+    'robocasa': build_robocasa_runtime,
+    'robotwin': build_robotwin_runtime,
+}
+
+
+class EvaluationRuntimeFactory:
+    """Carry resolved options without constructing models or planners."""
+
+    def __init__(self, options):
+        self.options = copy_options(options)
+        self.fingerprint = predictor_fingerprint(self.options)
+
+    def __call__(self, runner):
+        return EVAL_RUNTIME_FACTORIES[runner.inference_backend](runner,
+                                                                self.options)
+
+
+def build_default_eval_predictor(runner):
+    """Use the same setup-time factory for builder and direct callers."""
+    factory = getattr(runner, '_runtime_factory', None)
+    if factory is None:
+        factory = EvaluationRuntimeFactory(
+            resolve_policy_options(runner.cfg, 'eval'))
+        runner._runtime_factory = factory
+    return factory(runner)
+
+
+def eval_predictor_fingerprint(runner):
+    """Identify direct-call configs before RoboTwin selects a resume folder."""
+    predictor = getattr(runner, 'predictor', None)
+    if predictor is not None:
+        return getattr(predictor, 'fingerprint', None)
+    factory = getattr(runner, '_runtime_factory', None)
+    if factory is not None:
+        return factory.fingerprint
+    return predictor_fingerprint(
+        resolve_policy_options(getattr(runner, 'cfg', None), 'eval'))
 
 
 def build_native_eval_runner(runner_cfg, default_args=None):
-    """Resolve config and inject a runtime at the construction boundary."""
+    """Inject a setup-time factory; never load models in the builder."""
     from fluxvla.engines.utils.builder import build_from_cfg
     from fluxvla.engines.utils.root import RUNNERS
 
@@ -164,17 +230,5 @@ def build_native_eval_runner(runner_cfg, default_args=None):
     options = resolve_policy_options(args.get('cfg'), 'eval', args)
     args.pop('policy', None)
     args.pop('observation_adapter', None)
-    target = args['type']
-    cls = RUNNERS.get(target) if isinstance(target, str) else target
-    if (cls.inference_backend == 'robotwin' and args.get('predictor') is None):
-        args['predictor'] = _deferred_robotwin_predictor(args, options)
-    runner = build_from_cfg(args, RUNNERS)
-    try:
-        if runner.predictor is None:
-            runner.predictor = build_eval_predictor(runner, options, args)
-        return runner
-    except BaseException:
-        cleanup = getattr(runner, 'cleanup', None)
-        if callable(cleanup):
-            cleanup()
-        raise
+    args.setdefault('runtime_factory', EvaluationRuntimeFactory(options))
+    return build_from_cfg(args, RUNNERS)

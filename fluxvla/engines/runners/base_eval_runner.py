@@ -27,25 +27,61 @@ overwatch = initialize_overwatch(__name__)
 
 
 class BaseEvalRunner:
-    """Evaluation consumes an assembled predictor, never planner configs."""
+    """Prepare runtime at setup; evaluation never parses planner configs.
 
-    def __init__(self, predictor=None, **kwargs):
+    Native constructors store settings without loading weights. Existing
+    run_setup()/run() callers keep the same API; direct run() and
+    require_predictor() callers prepare the runtime automatically. Code that
+    accesses model components directly must call run_setup() first.
+    """
+
+    def __init__(self, predictor=None, runtime_factory=None, **kwargs):
         if 'policy' in kwargs or 'observation_adapter' in kwargs:
             raise TypeError('Build configured evaluation through '
                             'build_runner_from_cfg(), or inject a predictor '
                             'instance; runners do not construct policies.')
         self.predictor = predictor
+        self._runtime_factory = runtime_factory
+        self._eval_setup_done = False
+        self.vla = None
+        self.dataset = None
+        self.denormalize_action = None
 
     def require_predictor(self):
         if self.predictor is None:
-            raise RuntimeError('An assembled predictor is required; use '
-                               'build_runner_from_cfg() or inject predictor.')
+            # Direct run()/require_predictor() calls share the setup lifecycle.
+            self.run_setup()
+        if self.predictor is None:
+            raise RuntimeError(
+                'No evaluation runtime was created during setup')
+        return self.predictor
+
+    def run_setup(self):
+        self.setup_eval_runtime()
+
+    def setup_eval_runtime(self):
+        """Called only after a backend has prepared its runtime environment."""
+        if self.predictor is None:
+            from fluxvla.engines.evaluation_runtime import \
+                build_default_eval_predictor
+            try:
+                self.predictor = build_default_eval_predictor(self)
+            except BaseException:
+                self.vla = None
+                self.dataset = None
+                self.denormalize_action = None
+                raise
+        self._eval_setup_done = True
         return self.predictor
 
     def close_predictor(self):
         if getattr(self, 'predictor', None) is not None:
             self.predictor.close()
             self.predictor = None
+        self._eval_setup_done = False
+        self.vla = None
+        self.dataset = None
+        self.denormalize_action = None
 
     def cleanup(self):
         self.close_predictor()

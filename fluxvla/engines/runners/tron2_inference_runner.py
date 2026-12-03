@@ -307,6 +307,9 @@ class Tron2InferenceRunner(BaseInferenceRunner):
         head_trajectory = actions[:,
                                   14:16] if self.enable_head_control else None
 
+        trajectory_options = self._policy_trajectory_options()
+        if getattr(self, 'policy', None) is not None:
+            trajectory_options['acknowledge_waypoints'] = True
         published = self.ros_operator.execute_trajectory(
             left_arm_trajectory=actions[:, :7],
             right_arm_trajectory=actions[:, 7:14],
@@ -315,7 +318,7 @@ class Tron2InferenceRunner(BaseInferenceRunner):
             head_trajectory=head_trajectory,
             dt=self.dt,
             async_exec=native_async,
-            **self._policy_trajectory_options())
+            **trajectory_options)
 
         if native_async and self.execute_horizon is not None:
             time.sleep(self.execute_horizon * self.dt)

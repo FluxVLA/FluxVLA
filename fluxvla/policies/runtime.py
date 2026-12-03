@@ -141,22 +141,3 @@ def build_action_predictor(io, *, policy=None, observation_adapter=None):
         if observation_adapter is not None else None)
     return ActionPredictor(backend, io, adapter,
                            predictor_fingerprint(options))
-
-
-class DeferredPredictor:
-    """Delay GPU construction until the simulator worker selects its device."""
-
-    def __init__(self, factory, fingerprint=None):
-        self.factory = factory
-        self.fingerprint = fingerprint
-        self.instance = None
-
-    def prepare(self, device=None):
-        if self.instance is None:
-            self.instance = self.factory(device)
-        return self.instance
-
-    def close(self):
-        if self.instance is not None:
-            self.instance.close()
-            self.instance = None

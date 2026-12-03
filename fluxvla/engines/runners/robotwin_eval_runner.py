@@ -294,9 +294,7 @@ def get_model(usr_args: Dict[str, Any]) -> LocalFluxVLAPolicy:
 
     predictor = usr_args.get('predictor')
     if predictor is not None:
-        prepare = getattr(predictor, 'prepare', None)
-        return prepare(
-            usr_args.get('device')) if callable(prepare) else predictor
+        return predictor
 
     from fluxvla.engines.evaluation_runtime import (build_robotwin_model,
                                                     resolve_robotwin_settings)
@@ -585,7 +583,9 @@ class RobotwinEvalRunner(BaseEvalRunner):
 
     def _policy_fingerprint(self):
         # Keep the persisted field name compatible with earlier summaries.
-        return getattr(getattr(self, 'predictor', None), 'fingerprint', None)
+        from fluxvla.engines.evaluation_runtime import \
+            eval_predictor_fingerprint
+        return eval_predictor_fingerprint(self)
 
     def _resolve_run_dir(self) -> str:
         """Reuse the newest matching unfinished run, or create a new run."""
@@ -677,6 +677,8 @@ class RobotwinEvalRunner(BaseEvalRunner):
 
     def run_setup(self) -> None:
         """Validate inputs, prepare the run directory and build the model."""
+        if getattr(self, '_eval_setup_done', False):
+            return
         Path(self.run_dir).mkdir(parents=True, exist_ok=True)
         self._log_rank(
             f'RoboTwin setup: {time.strftime("%Y-%m-%d %H:%M:%S")}, '
@@ -697,6 +699,7 @@ class RobotwinEvalRunner(BaseEvalRunner):
         if self.rank == 0:
             self._write_summary_json(self._load_task_progress())
         if not self.local_task_list:
+            self._eval_setup_done = True
             return
         if torch.cuda.is_available():
             torch.cuda.set_device(self.device_id)
@@ -712,10 +715,13 @@ class RobotwinEvalRunner(BaseEvalRunner):
         self._setup_vulkan_icd()
         set_seed_everywhere(self.seed)
 
-        # Build model through the policy contract so upstream's per-task
-        # ``get_model`` call finds it already loaded.
+        # Use the same setup-time construction boundary as other backends.
+        try:
+            self.setup_eval_runtime()
+        except BaseException:
+            self.cleanup()
+            raise
         self._policy_module = sys.modules[__name__]
-        get_model(self._base_policy_args())
         self._log_rank(
             f'RoboTwin local model ready: checkpoint={self.ckpt_path}, '
             f'eval_chunk_size={self.eval_chunk_size}, '
@@ -1228,6 +1234,8 @@ class RobotwinEvalRunner(BaseEvalRunner):
 
     def run(self) -> str:
         """Run local tasks and write one merged summary on rank zero."""
+        if not getattr(self, '_eval_setup_done', False):
+            self.run_setup()
         previous = self._load_task_progress()
         task_results = {task: previous[task] for task in self.local_task_list}
         error = None

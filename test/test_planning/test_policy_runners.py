@@ -350,8 +350,9 @@ def patch_eval_runtime(monkeypatch, module):
 
 
 @pytest.mark.parametrize('hierarchical', [False, True])
+@pytest.mark.parametrize('direct', [False, True])
 def test_libero_full_loop_preserves_hooks_and_normalization(
-        monkeypatch, tmp_path, hierarchical):
+        monkeypatch, tmp_path, hierarchical, direct):
     import fluxvla.engines as engines
     from fluxvla.engines.runners import libero_eval_runner as module
     patch_eval_runtime(monkeypatch, module)
@@ -360,7 +361,8 @@ def test_libero_full_loop_preserves_hooks_and_normalization(
     model.configure_eval_env = Mock()
     model.build_eval_predict_action_kwargs = Mock(return_value={'extra': 123})
     model.after_eval_env_step = feedback.append
-    monkeypatch.setattr(engines, 'build_vla_from_cfg', lambda _: model)
+    build_model = Mock(return_value=model)
+    monkeypatch.setattr(engines, 'build_vla_from_cfg', build_model)
     monkeypatch.setattr(engines, 'build_dataset_from_cfg',
                         lambda _: lambda data: (inputs(data), None))
     denorm_calls = []
@@ -399,31 +401,42 @@ def test_libero_full_loop_preserves_hooks_and_normalization(
         module, '_get_libero_benchmark', lambda: SimpleNamespace(
             get_benchmark_dict=lambda: {'libero_spatial': lambda: suite}))
     monkeypatch.setattr(module, 'get_libero_env', lambda *a, **k: (env, TASK))
-    runner = build_runner_from_cfg(
-        dict(
-            type=LiberoEvalRunner,
-            cfg=Config(dict(model=dict(type='Fake'))),
-            seed=7,
-            ckpt_path=None,
-            model_family='fake',
-            task_suite_name='libero_spatial',
-            dataset={},
-            denormalize_action={},
-            requires_dataset_stats=False,
-            eval_chunk_size=2,
-            num_steps_wait=2,
-            max_steps=8,
-            num_trials_per_task=1,
-            num_inference_steps=7,
-            inference_seed=13,
-            norm_stats_key='custom-stats',
-            save_rollout_videos=False,
-            output_dir=str(tmp_path),
-            model_build_device='cpu',
-            enable_mixed_precision_training=False,
-            policy=policy_config(1, ('skill_0000',
-                                     'skill_0001')) if hierarchical else None))
+    args = dict(
+        type=LiberoEvalRunner,
+        cfg=Config(dict(model=dict(type='Fake'))),
+        seed=7,
+        ckpt_path=None,
+        model_family='fake',
+        task_suite_name='libero_spatial',
+        dataset={},
+        denormalize_action={},
+        requires_dataset_stats=False,
+        eval_chunk_size=2,
+        num_steps_wait=2,
+        max_steps=8,
+        num_trials_per_task=1,
+        num_inference_steps=7,
+        inference_seed=13,
+        norm_stats_key='custom-stats',
+        save_rollout_videos=False,
+        output_dir=str(tmp_path),
+        model_build_device='cpu',
+        enable_mixed_precision_training=False,
+        policy=policy_config(1, ('skill_0000',
+                                 'skill_0001')) if hierarchical else None)
+    if direct:
+        args.pop('type')
+        args['cfg'].policy = args.pop('policy')
+        runner = LiberoEvalRunner(**args)
+        assert runner.predictor is None
+    else:
+        runner = build_runner_from_cfg(args)
+    assert runner.vla is None and runner.predictor is None
+    build_model.assert_not_called()
     runner.run()
+    runner.run_setup()
+    build_model.assert_called_once()
+    assert runner.require_predictor() is runner.predictor
     assert env.closed
     assert (Path(runner.run_dir) / 'summary.txt').is_file()
     np.testing.assert_array_equal(env.actions[2], [50, 51])

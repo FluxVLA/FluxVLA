@@ -18,6 +18,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -59,6 +60,9 @@ class FakeVLA:
         self.resets = 0
 
     def eval(self):
+        return self
+
+    def to(self, **kwargs):
         return self
 
     def reset_inference_history(self):
@@ -394,7 +398,8 @@ def test_drawer_adapter_uses_geometry_not_fixture_contact(monkeypatch):
 @pytest.mark.parametrize(
     'mode',
     ['baseline', 'budget_failure', 'early_success', 'unverified_success'])
-def test_runner_execution_and_artifacts(monkeypatch, tmp_path, mode):
+@pytest.mark.parametrize('direct', [False, True])
+def test_runner_execution_and_artifacts(monkeypatch, tmp_path, mode, direct):
     import fluxvla.engines as engines
     from fluxvla.engines.runners import base_eval_runner, robocasa_eval_runner
     from fluxvla.engines.runners.robocasa_eval_runner import RobocasaEvalRunner
@@ -402,7 +407,8 @@ def test_runner_execution_and_artifacts(monkeypatch, tmp_path, mode):
 
     inputs, vla, denorm = FakeInputs(), FakeVLA(), FakeDenormalizer()
     monkeypatch.setattr(engines, 'build_dataset_from_cfg', lambda _: inputs)
-    monkeypatch.setattr(engines, 'build_vla_from_cfg', lambda _: vla)
+    build_model = Mock(return_value=vla)
+    monkeypatch.setattr(engines, 'build_vla_from_cfg', build_model)
     monkeypatch.setattr(engines, 'build_transform_from_cfg', lambda _: denorm)
     monkeypatch.setattr(
         base_eval_runner.overwatch, 'local_rank', lambda: 0, raising=False)
@@ -458,29 +464,41 @@ def test_runner_execution_and_artifacts(monkeypatch, tmp_path, mode):
                     inside=mode == 'unverified_success',
                     closed=mode == 'unverified_success')['predicates'])
 
-    runner = build_runner_from_cfg(
-        dict(
-            type=RobocasaEvalRunner,
-            cfg=Config(dict(model=dict(type='Fake'))),
-            seed=7,
-            ckpt_path=None,
-            model_family='fake',
-            task_list=['Fake/PnPCupToDrawerClose'],
-            dataset={},
-            denormalize_action={},
-            eval_chunk_size=2,
-            max_episode_steps=3,
-            num_trials_per_task=1,
-            model_build_device='cpu',
-            action_keys={'arm': [0, 2]},
-            requires_dataset_stats=False,
-            output_dir=str(tmp_path),
-            rollout_video_key=CAMERA,
-            policy=(policy_config(
-                max_chunks=1) if mode in ('budget_failure',
-                                          'unverified_success') else None),
-            observation_adapter=dict(type=Adapter)))
+    args = dict(
+        type=RobocasaEvalRunner,
+        cfg=Config(dict(model=dict(type='Fake'))),
+        seed=7,
+        ckpt_path=None,
+        model_family='fake',
+        task_list=['Fake/PnPCupToDrawerClose'],
+        dataset={},
+        denormalize_action={},
+        eval_chunk_size=2,
+        max_episode_steps=3,
+        num_trials_per_task=1,
+        model_build_device='cpu',
+        action_keys={'arm': [0, 2]},
+        requires_dataset_stats=False,
+        output_dir=str(tmp_path),
+        rollout_video_key=CAMERA,
+        policy=(policy_config(
+            max_chunks=1) if mode in ('budget_failure',
+                                      'unverified_success') else None),
+        observation_adapter=dict(type=Adapter))
+    if direct:
+        args.pop('type')
+        args['cfg'].policy = args.pop('policy')
+        args['cfg'].observation_adapter = args.pop('observation_adapter')
+        runner = RobocasaEvalRunner(**args)
+        assert runner.predictor is None
+    else:
+        runner = build_runner_from_cfg(args)
+    assert runner.vla is None and runner.predictor is None
+    build_model.assert_not_called()
     runner.run()
+    runner.run_setup()
+    build_model.assert_called_once()
+    assert runner.require_predictor() is runner.predictor
     expected_steps = {
         'baseline': 3,
         'budget_failure': 2,

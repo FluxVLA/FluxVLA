@@ -24,14 +24,17 @@ from fluxvla.datasets.tool_calling_dataset import ToolCallingLiberoDataset
 from fluxvla.engines.evaluation_runtime import build_eval_predictor
 from fluxvla.engines.runners import libero_eval_runner as module
 from fluxvla.engines.runners.libero_eval_runner import LiberoEvalRunner
+from fluxvla.models.vlas.minimax_vla import MiniMaxVLA
 from fluxvla.models.vlas.openai_vla import OpenAIVLA
 from fluxvla.transforms.normalize import IdentityLiberoAction
 
 
 @pytest.mark.parametrize('axis', range(3))
 @pytest.mark.parametrize('sign', [-1, 1])
+@pytest.mark.parametrize('chunk_size', [8, 10])
+@pytest.mark.parametrize('model_cls', [OpenAIVLA, MiniMaxVLA])
 def test_existing_runner_delivers_rotation_without_special_handling(
-        monkeypatch, tmp_path, axis, sign):
+        monkeypatch, tmp_path, axis, sign, chunk_size, model_cls):
     """Use the original run loop; fake only HTTP, physics and distribution."""
     observations = {
         'agentview_image': np.zeros((16, 16, 3), dtype=np.uint8),
@@ -75,7 +78,7 @@ def test_existing_runner_delivers_rotation_without_special_handling(
     for name in ('broadcast_object_list', 'all_reduce', 'barrier'):
         monkeypatch.setattr(module.dist, name, lambda *args, **kwargs: None)
 
-    model = OpenAIVLA(embodiment='libero', action_horizon=8)
+    model = model_cls(embodiment='libero', action_horizon=8)
     rotation = np.eye(3)[axis] * sign * 0.2
     monkeypatch.setattr(
         model._policy, '_post_json', lambda _: {
@@ -106,7 +109,7 @@ def test_existing_runner_delivers_rotation_without_special_handling(
         num_steps_wait=2,
         max_steps=8,
         seed=7,
-        eval_chunk_size=8,
+        eval_chunk_size=chunk_size,
         resize_size=256,
         num_inference_steps=None,
         inference_seed=None,

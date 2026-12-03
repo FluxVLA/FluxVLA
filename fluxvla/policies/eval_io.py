@@ -139,8 +139,6 @@ class LiberoInferenceIO(EvaluationIO):
         return kwargs
 
     def process_actions(self, actions, *, raw_state=None):
-        normalized = actions[0] if actions.ndim == 3 else actions[0, None, :]
-        self.normalized_actions = normalized.detach().float().cpu().numpy()
 
         def denormalize(data):
             return self.denormalize_action(
@@ -149,9 +147,24 @@ class LiberoInferenceIO(EvaluationIO):
                     task_suite_name=self.task_suite_name,
                     norm_stats_key=self.norm_stats_key))
 
-        return ActionChunkProcessor(denormalize, self.execute_horizon,
-                                    self.unnorm_key)(
-                                        actions)
+        processor = ActionChunkProcessor(denormalize, self.execute_horizon,
+                                         self.unnorm_key)
+        # LIBERO historically executes AT MOST eval_chunk_size actions.
+        # Tool-calling VLAs can return valid short (even single-step) chunks.
+        # Keep the other backends' strict horizon checks unchanged.
+        if isinstance(actions, torch.Tensor):
+            if actions.ndim == 3 and actions.shape[0] == 1:
+                horizon = int(actions.shape[1])
+                if horizon:
+                    processor.execute_horizon = min(self.execute_horizon,
+                                                    horizon)
+            elif actions.ndim == 2 and actions.shape[0] == 1:
+                processor.execute_horizon = 1
+        result = processor(actions)
+        normalized = actions[0] if actions.ndim == 3 else actions[0, None, :]
+        self.normalized_actions = (
+            normalized[:len(result[0])].detach().float().cpu().numpy())
+        return result
 
     def observe(self,
                 observation,

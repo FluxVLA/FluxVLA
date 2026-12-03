@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 from mmengine import Config
+from PIL import Image
 from safetensors.torch import save_file
 
 from fluxvla.engines.utils.builder import build_from_cfg
@@ -137,7 +138,9 @@ def request(candidates=None):
 
 
 def test_registered_local_backend_matches_training_prompt_and_reuses_weights(
-        local):
+        local, monkeypatch):
+    # An image object's address is not part of the model's text input.
+    monkeypatch.setattr(Image.Image, '__repr__', lambda _: '<Image at 0x999>')
     planner, processor, model, loads, model_loads = local
     req = request()
     req['observation'].update(
@@ -158,7 +161,9 @@ def test_registered_local_backend_matches_training_prompt_and_reuses_weights(
                     for part in content if part['type'] == 'image'
                 ], CAMERAS)[0]['content'][-1]['text']
             ]
-    rendered = repr(messages)
+    rendered = '\n'.join(part['text'] for message in messages
+                         for part in message['content']
+                         if part['type'] == 'text')
     assert all(text not in rendered for text in LABELS)
     assert 'skill_000' not in rendered and 'do not' not in rendered
     assert '999' not in rendered and 'success' not in rendered
@@ -351,7 +356,9 @@ def test_native_multimodal_processor_encodes_memory_with_images(
 
 
 @pytest.mark.parametrize('local', [dict(use_agent_memory=True)], indirect=True)
-def test_memory_projection_excludes_oracles_paths_ids_and_raw_feedback(local):
+def test_memory_projection_excludes_oracles_paths_ids_and_raw_feedback(
+        local, monkeypatch):
+    monkeypatch.setattr(Image.Image, '__repr__', lambda _: '<Image at 0x999>')
     planner, processor, _, _, _ = local
     harness = AgentHarness(CAMERAS)
     req = request()
@@ -375,7 +382,9 @@ def test_memory_projection_excludes_oracles_paths_ids_and_raw_feedback(local):
     before = copy.deepcopy(req['feedback'])
     planner.choose(**req)
     assert req['feedback'] == before
-    rendered = repr(processor.calls[-1][0])
+    rendered = '\n'.join(part['text'] for message in processor.calls[-1][0]
+                         for part in message['content']
+                         if part['type'] == 'text')
     for forbidden in ('secret', '999', 'skill_000', 'do not put', 'episode_id',
                       'keyframes', 'trace_path'):
         assert forbidden not in rendered

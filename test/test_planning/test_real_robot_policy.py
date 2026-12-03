@@ -350,6 +350,7 @@ def test_plain_vla_keeps_native_async_dispatch(monkeypatch, tmp_path,
     options = operator.execute_trajectory.call_args.kwargs
     assert options['async_exec'] is True
     assert 'stop_event' not in options
+    assert 'acknowledge_waypoints' not in options
 
 
 def test_plain_oli_rtc_keeps_its_original_scheduler(monkeypatch, tmp_path):
@@ -453,7 +454,8 @@ def test_tron2_servoj_reports_waypoints_not_interpolation_samples(
         np.zeros(length),
         head_trajectory=np.zeros((length, 2)),
         dt=0.001,
-        stop_event=event)
+        stop_event=event,
+        acknowledge_waypoints=True)
     assert count == len(grips) == len(joints) == min(length, stop_after)
     assert [target[0] for target in joints] == list(range(count))
 
@@ -483,5 +485,77 @@ def test_tron2_interrupted_interpolation_is_not_a_completed_waypoint():
         np.zeros(3),
         head_trajectory=np.zeros((3, 2)),
         dt=1,
-        stop_event=event)
+        stop_event=event,
+        acknowledge_waypoints=True)
     assert count == 1 and len(joints) == 2
+
+
+@pytest.mark.parametrize('async_exec', [False, True])
+@pytest.mark.parametrize('length', [1, 2, 3])
+@pytest.mark.parametrize('acknowledge_waypoints', [False, True])
+@pytest.mark.parametrize('external_stop_event', [False, True])
+def test_tron2_servoj_legacy_and_policy_command_sequences(
+        async_exec, length, acknowledge_waypoints, external_stop_event):
+    from fluxvla.engines.operators.tron2_operator import Tron2Operator
+
+    operator = object.__new__(Tron2Operator)
+    operator._traj_stop_event = threading.Event()
+    operator._traj_thread = None
+    operator.trajectory_exec_mode = 'servoj'
+    operator.servoj_frequency = 4
+    commands = []
+    operator._send_gripper = lambda **kw: commands.append(
+        ('gripper', kw['left_opening'], kw['right_opening']))
+    operator._servo_step = lambda target, *args: commands.append(
+        ('servo', target[0], target[7], target[14], args[1]))
+    operator._resolve_head_positions = lambda target: list(target)
+    arms = np.repeat(np.arange(length)[:, None], 7, axis=1)
+    head = np.repeat((10 + np.arange(length))[:, None], 2, axis=1)
+    options = dict(head_trajectory=head, dt=0.5, async_exec=async_exec)
+    if acknowledge_waypoints:
+        options['acknowledge_waypoints'] = True
+    if external_stop_event:
+        options['stop_event'] = threading.Event()
+    count = operator.execute_trajectory(arms, arms + 100, np.arange(length),
+                                        np.arange(length) + 100, **options)
+    if async_exec:
+        operator._traj_thread.join(timeout=1)
+        assert not operator.is_trajectory_running()
+        assert count is None
+    else:
+        assert count == (length if acknowledge_waypoints else None)
+
+    expected = []
+    global_step = 0
+    if acknowledge_waypoints:
+        expected.extend([('gripper', 0., 100.), ('servo', 0, 100, 10, 1)])
+        global_step = 1
+    for index in range(length - 1):
+        if not acknowledge_waypoints:
+            expected.append(('gripper', float(index), float(index + 100)))
+        for sample in (0.5, 1.0):
+            global_step += 1
+            target = index + sample
+            expected.append(
+                ('servo', target, target + 100, target + 10, global_step))
+        if acknowledge_waypoints:
+            expected.append(('gripper', float(index + 1), float(index + 101)))
+    if not acknowledge_waypoints:
+        expected.append(('gripper', float(length - 1), float(length + 99)))
+    assert commands == expected
+
+
+@pytest.mark.parametrize('async_execution', [False, True])
+def test_tron2_runner_opts_into_ack_only_with_policy(monkeypatch, tmp_path,
+                                                     async_execution):
+    runner, _, operator, _ = make_runner(monkeypatch, tmp_path,
+                                         Tron2InferenceRunner, 18,
+                                         async_execution)
+    operator.execute_trajectory = Mock(return_value=2)
+    assert runner._execute_actions(
+        np.zeros((3, 18)), runner._policy_publish_rate()) == 2
+    options = operator.execute_trajectory.call_args.kwargs
+    assert options['acknowledge_waypoints'] is True
+    assert options['stop_event'] is runner._policy_stop_event
+    # The policy actor, not the native operator, owns async execution/ACK.
+    assert options['async_exec'] is False

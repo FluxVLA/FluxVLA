@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import csv
 import gc
 import json
@@ -24,7 +25,6 @@ from typing import Dict, Optional
 import torch
 import torch.distributed as dist
 import tqdm
-from safetensors.torch import load_file
 
 from fluxvla.engines.utils import initialize_overwatch
 from fluxvla.engines.utils.eval_utils import (get_libero_dummy_action,
@@ -87,7 +87,7 @@ class LiberoEvalRunner(BaseEvalRunner):
         denormalize_action (Dict): Configuration for denormalizing actions.
         norm_stats_path (str): Optional explicit dataset statistics path.
         requires_dataset_stats (bool): Whether missing dataset statistics
-            should fail runner construction. Defaults to True.
+            should fail evaluation setup. Defaults to True.
         eval_chunk_size (int): Size of the chunks for evaluation.
             Default is 1.
         resize_size (int): Size to which images will be resized.
@@ -446,79 +446,16 @@ class LiberoEvalRunner(BaseEvalRunner):
                  enable_mixed_precision_training: bool = True,
                  controller_use_delta: Optional[bool] = None,
                  **kwargs):
-        from fluxvla.engines import (build_dataset_from_cfg,
-                                     build_transform_from_cfg,
-                                     build_vla_from_cfg)
         super().__init__(**kwargs)
         self.set_common_eval_attrs(cfg, seed, ckpt_path, model_family,
                                    mixed_precision_dtype,
                                    enable_mixed_precision_training)
-        if (model_build_device is not None
-                and str(model_build_device).startswith('cuda')
-                and torch.cuda.is_available()):
-            torch.cuda.set_device(self.device_id)
-        model_cfg = self.prepare_eval_model_cfg(
-            cfg,
-            model_build_device=model_build_device,
-            model_build_dtype=model_build_dtype)
-        self.vla = build_vla_from_cfg(model_cfg).eval()
-        # Load checkpoint weights if ckpt_path is provided
-        if ckpt_path is not None:
-            assert Path.exists(Path(ckpt_path)), \
-                f'Checkpoint path {ckpt_path} does not exist!'
-
-            if ckpt_path.endswith('.safetensors'):
-                state_dict = load_file(ckpt_path, device='cpu')
-            else:
-                # A sibling .safetensors is preferred when available because
-                # the .pt file also contains the optimizer/scheduler state
-                # which is unnecessary for inference and quickly exhausts
-                # CPU RAM when loaded on every rank (SIGKILL / exit -9).
-                sf_candidate = (
-                    ckpt_path[:-len('.pt')] +
-                    '.safetensors' if ckpt_path.endswith('.pt') else None)
-                if sf_candidate is not None and os.path.exists(sf_candidate):
-                    state_dict = load_file(sf_candidate, device='cpu')
-                else:
-                    # mmap=True avoids copying the whole checkpoint into RAM
-                    # on every rank.
-                    try:
-                        checkpoint = torch.load(
-                            ckpt_path, map_location='cpu', mmap=True)
-                    except TypeError:
-                        checkpoint = torch.load(ckpt_path, map_location='cpu')
-                    if isinstance(checkpoint, dict) and 'model' in checkpoint:
-                        state_dict = checkpoint['model']
-                        # Drop optimizer/scheduler state ASAP to reclaim RAM.
-                        checkpoint.pop('optimizer_state_dict', None)
-                        checkpoint.pop('scheduler_state_dict', None)
-                        checkpoint.pop('optimizer_state_index_to_name', None)
-                    else:
-                        state_dict = checkpoint
-                    del checkpoint
-                    gc.collect()
-            self.load_eval_state_dict(state_dict, allowed_missing_key_prefixes)
-            del state_dict
-            gc.collect()
-        data_stat_path = norm_stats_path
-        if data_stat_path is None and self.ckpt_path is not None:
-            data_stat_path = self.default_stats_path(self.ckpt_path)
-        if requires_dataset_stats:
-            assert data_stat_path is not None, (
-                'norm_stats_path or ckpt_path is required for this '
-                'LIBERO evaluation config.')
-        if data_stat_path is not None:
-            assert os.path.exists(data_stat_path), \
-                f'Dataset statistics file not found at {data_stat_path}!'
-        # Load dataset and denormalization action
-        denormalize_action['norm_stats'] = data_stat_path
+        self.dataset_cfg = copy.deepcopy(dataset)
+        self.denormalize_action_cfg = copy.deepcopy(denormalize_action)
+        self.norm_stats_path = norm_stats_path
+        self.requires_dataset_stats = bool(requires_dataset_stats)
+        self.allowed_missing_key_prefixes = allowed_missing_key_prefixes
         self.norm_stats_key = norm_stats_key or f'{task_suite_name}_no_noops'
-        dataset['task_suite_name'] = task_suite_name
-        dataset['norm_stats_key'] = self.norm_stats_key
-        dataset['norm_stats'] = data_stat_path
-        self._inject_checkpoint_tokenizer(dataset, ckpt_path)
-        self.dataset = build_dataset_from_cfg(dataset)
-        self.denormalize_action = build_transform_from_cfg(denormalize_action)
         self.eval_chunk_size = eval_chunk_size
         self.model_family = model_family
         self.task_suite_name = task_suite_name
@@ -557,40 +494,17 @@ class LiberoEvalRunner(BaseEvalRunner):
             self.device_id if result_gpu_id is None else int(result_gpu_id))
         self.controller_use_delta = controller_use_delta
 
-        if data_stat_path is not None and os.path.isfile(data_stat_path):
-            with open(data_stat_path, 'r') as f:
-                norm_stats = json.load(f)
-            self.update_model_norm_stats(norm_stats)
-        elif requires_dataset_stats:
-            overwatch.warning(
-                'WARNING: No local dataset_statistics.json file found for current checkpoint.\n'  # noqa: E501
-                'You can ignore this if you are loading the base VLA (i.e. not fine-tuned) checkpoint.'  # noqa: E501
-                'Otherwise, you may run into errors when trying to call `predict_action()` due to an absent `unnorm_key`.'  # noqa: E501
-            )
-
     def run_setup(self):
-        """Set up the evaluation environment and model."""
-        set_seed_everywhere(self.seed)
-        # API-backed policies can keep the model itself on CPU, but the
-        # distributed metric tensors below still use CUDA/NCCL. Bind every
-        # rank to its local GPU before the CPU-model early return so parallel
-        # evaluation does not put all ranks' collectives on cuda:0.
+        """Prepare the device, then create the inference runtime once."""
+        if getattr(self, '_eval_setup_done', False):
+            return
+        # Collectives remain rank-local even for API models on CPU.
         if torch.cuda.is_available():
             torch.cuda.set_device(self.device_id)
-        self.vla.eval()
-        self.vla.freeze_vision_backbone = True
-        self.vla.freeze_llm_backbone = True
-        self.vla.freeze_projector = True
-        self.vla.freeze_vlm_backbone = True
-        if self.model_build_device == 'cpu':
-            self.vla.to(device='cpu')
-            return
-
-        if self.enable_mixed_precision_training:
-            self.vla.to(
-                device=self.device_id, dtype=self.mixed_precision_dtype)
-        else:
-            self.vla.cuda(self.device_id)
+        self.setup_eval_runtime()
+        # As before, model/dataset initialization must not consume the RNG
+        # sequence used for evaluation action sampling.
+        set_seed_everywhere(self.seed)
 
     def cleanup(self) -> None:
         """Release per-suite evaluation resources before the next suite."""
