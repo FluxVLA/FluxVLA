@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Setup-only loading, direct entrypoints and backend factory dispatch."""
+"""Evaluation runtime assembly, lazy loading and resume compatibility."""
 
 import copy
 import json
@@ -33,7 +33,8 @@ from fluxvla.engines.runners import (base_eval_runner, libero_eval_runner,
                                      robocasa_eval_runner,
                                      robotwin_eval_runner)
 from fluxvla.engines.runners.base_eval_runner import BaseEvalRunner
-from fluxvla.policies.runtime import predictor_fingerprint
+from fluxvla.policies.runtime import (predictor_fingerprint,
+                                      resolve_policy_options)
 
 BACKENDS = {
     'libero': libero_eval_runner.LiberoEvalRunner,
@@ -226,18 +227,6 @@ def test_robocasa_setup_keeps_source_name_mapping_and_group_statistics(
     assert runner.predictor.io.group_stats == groups
 
 
-def test_injected_predictor_is_never_rebuilt(component_builders):
-    _, model, dataset, denormalize = component_builders
-    predictor = Mock()
-    runner = make_runner('libero', Config(dict()), predictor=predictor)
-    assert runner.require_predictor() is predictor
-    runner.run_setup()
-    runner.run_setup()
-    model.assert_not_called()
-    dataset.assert_not_called()
-    denormalize.assert_not_called()
-
-
 @pytest.mark.parametrize('backend', BACKENDS)
 def test_failed_setup_clears_partial_components_and_allows_retry(
         tmp_path, component_builders, backend):
@@ -356,3 +345,146 @@ def test_robotwin_rank_without_tasks_does_not_initialize_model_or_cache(
     build.assert_not_called()
     assert runner.predictor is runner._warp_cache is None
     assert runner._eval_setup_done
+
+
+@pytest.mark.parametrize('backend', [None, 'libero'])
+def test_injected_predictor_is_reused_until_closed(monkeypatch,
+                                                   component_builders,
+                                                   backend):
+    _, model, dataset, denormalize = component_builders
+    first, second = Mock(), Mock()
+    assemble = Mock(return_value=second)
+    monkeypatch.setattr(evaluation_runtime, 'build_default_eval_predictor',
+                        assemble)
+    runner = (
+        BaseEvalRunner(predictor=first) if backend is None else make_runner(
+            backend, Config(dict()), predictor=first))
+    assert runner.require_predictor() is first
+    runner.run_setup()
+    runner.run_setup()
+    assemble.assert_not_called()
+    model.assert_not_called()
+    dataset.assert_not_called()
+    denormalize.assert_not_called()
+    runner.close_predictor()
+    first.close.assert_called_once()
+    assert runner.require_predictor() is second
+    assert runner.require_predictor() is second
+    assemble.assert_called_once_with(runner)
+
+
+def test_eval_runner_rejects_policy_configs():
+    for key in ('policy', 'observation_adapter'):
+        with pytest.raises(TypeError, match='inject a predictor'):
+            BaseEvalRunner(**{key: {}})
+
+
+@pytest.mark.parametrize('direct', [False, True])
+@pytest.mark.parametrize('hierarchical', [False, True])
+def test_robotwin_direct_and_builder_load_only_after_environment_setup(
+        monkeypatch, tmp_path, direct, hierarchical):
+    from fluxvla.engines.utils import build_runner_from_cfg
+
+    module = robotwin_eval_runner
+    monkeypatch.setattr(module.dist, 'is_initialized', lambda: False)
+    monkeypatch.setattr(module.torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(
+        module.overwatch, 'local_rank', lambda: 0, raising=False)
+    events = []
+    runtime = SimpleNamespace(
+        close=Mock(),
+        vla=object(),
+        dataset=object(),
+        denormalize_action=object())
+    construct = Mock(
+        side_effect=lambda *args: (events.append('model'), runtime)[1])
+    monkeypatch.setattr(evaluation_runtime, 'build_robotwin_model', construct)
+    policy = dict(type='HierarchicalPolicy') if hierarchical else None
+    cfg = Config(dict(model=dict(type='Fake'), policy=policy))
+    checkpoint = str(tmp_path / 'checkpoints/step-10.pt')
+    Path(checkpoint).parent.mkdir(parents=True)
+    Path(checkpoint).touch()
+    root = tmp_path / 'RoboTwin'
+    (root / 'script').mkdir(parents=True)
+    (root / 'script/eval_policy.py').touch()
+    previous = tmp_path / 'eval_runs/step-10/EVAL-robotwin-fake-old'
+    previous.mkdir(parents=True)
+    summary = previous / 'summary.json'
+    payload = dict(
+        ckpt=checkpoint,
+        task_suite_name='clean',
+        trials_per_task=100,
+        max_episode_steps=None,
+        seed=7,
+        instruction_type='unseen',
+        eval_chunk_size=2,
+        task_list=['stack_blocks'],
+        task_results={},
+        overall=dict(completed_tasks=0, total_tasks=1))
+    summary.write_text(json.dumps(payload))
+    args = dict(
+        cfg=cfg,
+        seed=7,
+        ckpt_path=checkpoint,
+        model_family='fake',
+        task_list=['stack_blocks'],
+        dataset=dict(type='FakeDataset'),
+        denormalize_action=dict(type='FakeDenormalizer'),
+        result_output_dir=str(tmp_path),
+        robotwin_root=str(root),
+        resume=True,
+        eval_chunk_size=2,
+        mixed_precision_dtype='bf16',
+        enable_mixed_precision_training=False)
+    runner = (
+        module.RobotwinEvalRunner(**args) if direct else build_runner_from_cfg(
+            dict(type=module.RobotwinEvalRunner, **args)))
+    # Resume compatibility is known before any model/planner is loaded.
+    assert (runner.run_dir == str(previous)) is (not hierarchical)
+    assert runner._policy_fingerprint() == predictor_fingerprint(
+        resolve_policy_options(cfg, 'eval'))
+    construct.assert_not_called()
+    assert runner.predictor is None and runner.vla is None
+    # Matching policy settings resume; changed settings must stay isolated.
+    fingerprint = runner._policy_fingerprint()
+    payload['policy_fingerprint'] = fingerprint
+    summary.write_text(json.dumps(payload))
+    assert runner._resolve_run_dir() == str(previous)
+    changed_fingerprint = predictor_fingerprint(
+        dict(policy=dict(type='HierarchicalPolicy', max_episode_chunks=2)))
+    payload['policy_fingerprint'] = changed_fingerprint
+    summary.write_text(json.dumps(payload))
+    assert runner._resolve_run_dir() != str(previous)
+    payload['policy_fingerprint'] = fingerprint
+    summary.write_text(json.dumps(payload))
+    monkeypatch.setattr(runner, '_setup_vulkan_icd',
+                        lambda: events.append('environment'))
+    predictor = runner.require_predictor()
+    assert predictor is runtime
+    assert events == ['environment', 'model']
+    assert runner.require_predictor() is predictor
+    assert runner._base_policy_args()['predictor'] is predictor
+    assert module.get_model(runner._base_policy_args()) is runtime
+    runner.run_setup()
+    construct.assert_called_once()
+    passed_cfg, settings, options = construct.call_args.args
+    assert passed_cfg is cfg
+    assert settings['device'] == 'cuda:0'
+    assert settings['mixed_precision_dtype'] == 'bf16'
+    assert settings['dataset'] == args['dataset']
+    assert settings['denormalize_action'] == args['denormalize_action']
+    assert options == resolve_policy_options(cfg, 'eval')
+    assert runner._policy_fingerprint() == predictor_fingerprint(options)
+    assert runner._resolve_run_dir() == str(previous)
+    runner.close_predictor()
+    runtime.close.assert_called_once()
+    assert runner.predictor is None and runner.vla is None
+    assert runner.require_predictor() is runtime
+    assert construct.call_count == 2
+    assert events == ['environment', 'model', 'environment', 'model']
+    assert runner._resolve_run_dir() == str(previous)
+    runtime.fingerprint = changed_fingerprint
+    assert runner._resolve_run_dir() != str(previous)
+    payload['policy_fingerprint'] = changed_fingerprint
+    summary.write_text(json.dumps(payload))
+    assert runner._resolve_run_dir() == str(previous)

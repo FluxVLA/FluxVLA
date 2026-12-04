@@ -14,8 +14,6 @@
 """Shared eval/inference policy contracts; no API, GPU or robot connection."""
 
 import copy
-import inspect
-import json
 import sys
 import threading
 from pathlib import Path
@@ -30,13 +28,10 @@ from mmengine import Config
 from fluxvla.engines.runners.base_eval_runner import BaseEvalRunner
 from fluxvla.engines.runners.base_inference_runner import BaseInferenceRunner
 from fluxvla.engines.runners.libero_eval_runner import LiberoEvalRunner
-from fluxvla.engines.runners.robocasa_eval_runner import RobocasaEvalRunner
-from fluxvla.engines.runners.robotwin_eval_runner import RobotwinEvalRunner
 from fluxvla.engines.utils import build_runner_from_cfg
 from fluxvla.policies import VLAPolicy
 from fluxvla.policies.eval_io import RobocasaInferenceIO
 from fluxvla.policies.runtime import (build_action_predictor,
-                                      predictor_fingerprint,
                                       resolve_policy_options)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -173,23 +168,6 @@ def make_inference(monkeypatch,
     runner._get_user_task_instruction = lambda _: [TASK] * repeats
     runner._poll_keyboard_pause = lambda: False
     return runner, model, inputs, denorm_calls
-
-
-def test_eval_runners_consume_predictors_not_policy_configs():
-    assert 'predictor' in inspect.signature(BaseEvalRunner).parameters
-    for runner in (BaseEvalRunner, RobocasaEvalRunner, LiberoEvalRunner,
-                   RobotwinEvalRunner):
-        assert 'policy' not in inspect.signature(runner).parameters
-        assert 'observation_adapter' not in inspect.signature(
-            runner).parameters
-        assert not hasattr(runner, 'setup_policy')
-    for key in ('policy', 'observation_adapter'):
-        with pytest.raises(TypeError, match='inject a predictor'):
-            BaseEvalRunner(**{key: {}})
-    # Native robot inference retains its own shared policy composition path.
-    assert 'policy' in inspect.signature(BaseInferenceRunner).parameters
-    assert 'observation_adapter' in inspect.signature(
-        BaseInferenceRunner).parameters
 
 
 def test_config_resolution_does_not_copy_initialized_backend():
@@ -552,47 +530,6 @@ def test_synchronous_operators_report_partial_publication(
         operator._send_joints = lambda left, right: published.append(left)
         count = operator.execute_trajectory(np.ones((3, 7)), np.ones((3, 7)))
     assert count == len(published) == stop_after
-
-
-def test_robotwin_resume_does_not_mix_baseline_and_policy(tmp_path):
-    runner = object.__new__(RobotwinEvalRunner)
-    runner.predictor = SimpleNamespace(fingerprint=None)
-    runner.ckpt_path = str(tmp_path / 'step-10.pt')
-    runner.result_output_dir = str(tmp_path)
-    runner.resume = True
-    runner.model_family = 'fake'
-    runner.run_id_suffix = None
-    runner.task_suite_name = 'clean'
-    runner.num_trials_per_task = 1
-    runner.max_episode_steps = 5
-    runner.seed = 7
-    runner.instruction_type = 'unseen'
-    runner.eval_chunk_size = 2
-    runner.task_list = ['task']
-    previous = tmp_path / 'eval_runs/step-10/EVAL-robotwin-fake-old'
-    previous.mkdir(parents=True)
-    payload = dict(
-        ckpt=runner.ckpt_path,
-        task_suite_name='clean',
-        trials_per_task=1,
-        max_episode_steps=5,
-        seed=7,
-        instruction_type='unseen',
-        eval_chunk_size=2,
-        task_list=['task'],
-        overall=dict(completed_tasks=0, total_tasks=1))
-    summary = previous / 'summary.json'
-    summary.write_text(json.dumps(payload))
-    assert runner._resolve_run_dir() == str(previous)
-    runner.predictor.fingerprint = predictor_fingerprint(
-        dict(policy=policy_config()))
-    assert runner._resolve_run_dir() != str(previous)
-    payload['policy_fingerprint'] = runner._policy_fingerprint()
-    summary.write_text(json.dumps(payload))
-    assert runner._resolve_run_dir() == str(previous)
-    runner.predictor.fingerprint = predictor_fingerprint(
-        dict(policy=policy_config(max_chunks=2)))
-    assert runner._resolve_run_dir() != str(previous)
 
 
 def test_adapter_only_uses_default_policy_without_leaking_environment():
