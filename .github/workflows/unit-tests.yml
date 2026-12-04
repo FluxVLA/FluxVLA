@@ -281,12 +281,14 @@ jobs:
           "$BASE_PYTHON" -m pip freeze > "$REPORT_DIR/environment.txt"
           git rev-parse HEAD > "$REPORT_DIR/commit.txt"
 
-      - name: Run all default unit tests with independent seeds and orders
+      - name: Run CUDA unit tests with independent seeds and orders
         id: pytest
+        # Themis integration needs a separate checkout. Match the CPU job's
+        # explicit selection without skipping models or weakening reports.
         run: |
           status=0
           for seed in 0 17 2026; do
-            PYTHONHASHSEED="$seed" "$BASE_PYTHON" -m pytest -q -ra \
+            PYTHONHASHSEED="$seed" "$BASE_PYTHON" -m pytest -q -ra -m 'not themis' \
               --test-order-seed="$seed" \
               --junitxml="$REPORT_DIR/junit-$seed.xml" \
               2>&1 | tee "$REPORT_DIR/pytest-$seed.log" || status=1

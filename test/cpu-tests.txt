@@ -38,4 +38,4 @@ test/test_datasets/test_parquet_subtask.py
 test/test_datasets/test_lerobot_subtask_vlm.py
 test/test_planning
 test/test_runners/test_serving_policy.py
-test/test_runners/test_inference_timeout.py
+test/test_runners/test_serving_runner.py

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Keep hosted Parquet tests aligned with the training dataset dependency."""
+"""Hosted CPU test dependencies and test selection contracts."""
 
 from pathlib import Path
 
@@ -32,3 +32,17 @@ def test_cpu_parquet_tests_install_training_datasets_version():
     assert cpu.get('datasets') == runtime['datasets'], (
         'Hosted Parquet tests need the same datasets pin as training; '
         'a developer environment must not supply an undeclared dependency.')
+
+
+def test_cpu_manifest_references_existing_test_paths():
+    manifest = ROOT / 'test/cpu-tests.txt'
+    entries = [
+        entry for line in manifest.read_text().splitlines()
+        if (entry := line.split('#', 1)[0].strip())
+    ]
+    assert entries, 'The CPU test manifest must not be empty'
+    missing = [
+        entry for entry in entries
+        if not (ROOT / entry.split('::', 1)[0]).exists()
+    ]
+    assert not missing, f'Missing CPU test paths: {missing}'
