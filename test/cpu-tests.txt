@@ -25,6 +25,7 @@ test/test_runners/test_vlm_legacy_compatibility.py
 test/test_runners/test_textvqa_eval_runner.py
 test/test_runners/test_libero_openai_rotation_compatibility.py
 test/test_runners/test_robocasa_eval_output_paths.py
+test/test_runners/test_libero_eval_output_paths.py
 test/test_runners/test_robotwin_eval_output_paths.py
 test/test_datasets/test_dataset_wrapper.py
 test/test_runners/test_eval_episode_store.py
@@ -35,3 +36,6 @@ test/test_transforms/test_urdf_kinematics.py
 test/test_runners/test_robotwin_denormalize_chain.py
 test/test_datasets/test_parquet_subtask.py
 test/test_datasets/test_lerobot_subtask_vlm.py
+test/test_planning
+test/test_runners/test_serving_policy.py
+test/test_runners/test_serving_runner.py

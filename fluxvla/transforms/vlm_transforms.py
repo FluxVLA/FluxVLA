@@ -264,9 +264,9 @@ class ProcessVLMSFTInputs:
     is loaded lazily per worker and excluded from spawn/pickle state. Raw
     metadata is preserved; VLMSFTCollator selects only model input tensors.
 
-    ``enable_thinking=None`` preserves the checkpoint's SFT template default.
-    Set False for direct-answer SFT or True for thinking-enabled SFT. Existing
-    generation behavior is unchanged.
+    ``enable_thinking=None`` preserves the checkpoint's SFT template default
+    and the existing non-thinking generation path. Set False explicitly for
+    direct-answer SFT; True enables thinking for both SFT and generation.
     """
 
     def __init__(self,
@@ -337,11 +337,20 @@ class ProcessVLMSFTInputs:
         """
         content = [dict(type='image', image=os.fspath(p)) for p in image_paths]
         content.append(dict(type='text', text=question))
+        return self.encode_messages([dict(role='user', content=content)])
+
+    def encode_messages(self, messages):
+        """Encode image/text messages for generation, including PIL images.
+
+        Keep camera labels and interleaved content intact so online subtask
+        prediction can use exactly the same conversation as its SFT data,
+        without an assistant target or an intermediate image file.
+        """
         output = dict(self._get_processor().apply_chat_template(
-            [dict(role='user', content=content)],
+            messages,
             tokenize=True,
             add_generation_prompt=True,
-            enable_thinking=False,
+            enable_thinking=self.enable_thinking or False,
             return_dict=True,
             return_tensors='pt',
             truncation=False))
@@ -365,7 +374,7 @@ class ProcessVLMSFTInputs:
             processor_path=self.processor_path,
             image_max_pixels=self.image_max_pixels,
             max_length=self.truncation_max_length,
-            enable_thinking=False,
+            enable_thinking=self.enable_thinking or False,
             tokenizer_sha256=hashlib.sha256(
                 tokenizer.backend_tokenizer.to_str().encode()).hexdigest())
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from fluxvla.engines.evaluation_loaders import place_libero_model
 from fluxvla.engines.runners import libero_eval_runner
 from fluxvla.engines.runners.libero_eval_runner import LiberoEvalRunner
 
@@ -62,6 +63,8 @@ def test_libero_cpu_model_still_binds_rank_cuda_device(monkeypatch):
                         lambda: True)
     monkeypatch.setattr(libero_eval_runner.torch.cuda, 'set_device',
                         selected_devices.append)
+    monkeypatch.setattr(runner, 'setup_eval_runtime',
+                        lambda: place_libero_model(runner))
 
     runner.run_setup()
 
