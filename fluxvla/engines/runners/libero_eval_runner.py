@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import csv
 import gc
 import json
@@ -24,7 +25,6 @@ from typing import Dict, Optional
 import torch
 import torch.distributed as dist
 import tqdm
-from safetensors.torch import load_file
 
 from fluxvla.engines.utils import initialize_overwatch
 from fluxvla.engines.utils.eval_utils import (get_libero_dummy_action,
@@ -87,7 +87,7 @@ class LiberoEvalRunner(BaseEvalRunner):
         denormalize_action (Dict): Configuration for denormalizing actions.
         norm_stats_path (str): Optional explicit dataset statistics path.
         requires_dataset_stats (bool): Whether missing dataset statistics
-            should fail runner construction. Defaults to True.
+            should fail evaluation setup. Defaults to True.
         eval_chunk_size (int): Size of the chunks for evaluation.
             Default is 1.
         resize_size (int): Size to which images will be resized.
@@ -130,8 +130,6 @@ class LiberoEvalRunner(BaseEvalRunner):
         save_multi_view_rollout_videos (bool): Whether replay videos include
             all configured image views. When false, only the first replay view
             is saved.
-        save_action_traces (bool): Whether to save normalized actions,
-            denormalized actions, rewards, and end-effector states as JSONL.
         rollout_dir (str): Optional directory for rollout videos. Relative
             paths are resolved under the active video root.
         run_id_suffix (str): Optional suffix appended to the eval run id.
@@ -150,10 +148,6 @@ class LiberoEvalRunner(BaseEvalRunner):
             precision training.
             Default is True.
     """
-
-    # Default matches the ``save_action_traces`` constructor argument so that
-    # partially constructed runners never fail on this read.
-    save_action_traces: bool = False
 
     @staticmethod
     def _inject_checkpoint_tokenizer(dataset: Dict, ckpt_path: str) -> None:
@@ -370,18 +364,6 @@ class LiberoEvalRunner(BaseEvalRunner):
         return self.save_rollout_videos or (self.save_failed_rollout_videos
                                             and not bool(success))
 
-    def _write_action_trace(self, rows: list, task_id: int,
-                            trial_id: int) -> None:
-        if not self.save_action_traces:
-            return
-        trace_root = self.result_output_dir or self.run_dir
-        trace_dir = os.path.join(trace_root, self.task_suite_name, 'traces')
-        os.makedirs(trace_dir, exist_ok=True)
-        trace_path = os.path.join(trace_dir,
-                                  f'task{task_id}_trial{trial_id}.jsonl')
-        with open(trace_path, 'w', encoding='utf-8') as stream:
-            stream.writelines(json.dumps(row) + '\n' for row in rows)
-
     def _get_replay_img_keys(self) -> list:
         """Find eval image keys used for lightweight replay frames."""
         img_keys = getattr(self.dataset, 'img_keys', None)
@@ -426,6 +408,8 @@ class LiberoEvalRunner(BaseEvalRunner):
                 return replay_img
             raise
 
+    inference_backend = 'libero'
+
     def __init__(self,
                  cfg: Dict,
                  seed: int,
@@ -453,7 +437,6 @@ class LiberoEvalRunner(BaseEvalRunner):
                  save_rollout_videos: bool = True,
                  save_failed_rollout_videos: bool = False,
                  save_multi_view_rollout_videos: bool = False,
-                 save_action_traces: bool = False,
                  rollout_dir: str = None,
                  run_id_suffix: str = None,
                  output_dir: str = None,
@@ -461,79 +444,18 @@ class LiberoEvalRunner(BaseEvalRunner):
                  result_gpu_id: int = None,
                  mixed_precision_dtype: str = 'bf16',
                  enable_mixed_precision_training: bool = True,
-                 controller_use_delta: Optional[bool] = None):
-        from fluxvla.engines import (build_dataset_from_cfg,
-                                     build_transform_from_cfg,
-                                     build_vla_from_cfg)
+                 controller_use_delta: Optional[bool] = None,
+                 **kwargs):
+        super().__init__(**kwargs)
         self.set_common_eval_attrs(cfg, seed, ckpt_path, model_family,
                                    mixed_precision_dtype,
                                    enable_mixed_precision_training)
-        if (model_build_device is not None
-                and str(model_build_device).startswith('cuda')
-                and torch.cuda.is_available()):
-            torch.cuda.set_device(self.device_id)
-        model_cfg = self.prepare_eval_model_cfg(
-            cfg,
-            model_build_device=model_build_device,
-            model_build_dtype=model_build_dtype)
-        self.vla = build_vla_from_cfg(model_cfg).eval()
-        # Load checkpoint weights if ckpt_path is provided
-        if ckpt_path is not None:
-            assert Path.exists(Path(ckpt_path)), \
-                f'Checkpoint path {ckpt_path} does not exist!'
-
-            if ckpt_path.endswith('.safetensors'):
-                state_dict = load_file(ckpt_path, device='cpu')
-            else:
-                # A sibling .safetensors is preferred when available because
-                # the .pt file also contains the optimizer/scheduler state
-                # which is unnecessary for inference and quickly exhausts
-                # CPU RAM when loaded on every rank (SIGKILL / exit -9).
-                sf_candidate = (
-                    ckpt_path[:-len('.pt')] +
-                    '.safetensors' if ckpt_path.endswith('.pt') else None)
-                if sf_candidate is not None and os.path.exists(sf_candidate):
-                    state_dict = load_file(sf_candidate, device='cpu')
-                else:
-                    # mmap=True avoids copying the whole checkpoint into RAM
-                    # on every rank.
-                    try:
-                        checkpoint = torch.load(
-                            ckpt_path, map_location='cpu', mmap=True)
-                    except TypeError:
-                        checkpoint = torch.load(ckpt_path, map_location='cpu')
-                    if isinstance(checkpoint, dict) and 'model' in checkpoint:
-                        state_dict = checkpoint['model']
-                        # Drop optimizer/scheduler state ASAP to reclaim RAM.
-                        checkpoint.pop('optimizer_state_dict', None)
-                        checkpoint.pop('scheduler_state_dict', None)
-                        checkpoint.pop('optimizer_state_index_to_name', None)
-                    else:
-                        state_dict = checkpoint
-                    del checkpoint
-                    gc.collect()
-            self.load_eval_state_dict(state_dict, allowed_missing_key_prefixes)
-            del state_dict
-            gc.collect()
-        data_stat_path = norm_stats_path
-        if data_stat_path is None and self.ckpt_path is not None:
-            data_stat_path = self.default_stats_path(self.ckpt_path)
-        if requires_dataset_stats:
-            assert data_stat_path is not None, (
-                'norm_stats_path or ckpt_path is required for this '
-                'LIBERO evaluation config.')
-        if data_stat_path is not None:
-            assert os.path.exists(data_stat_path), \
-                f'Dataset statistics file not found at {data_stat_path}!'
-        # Load dataset and denormalization action
-        denormalize_action['norm_stats'] = data_stat_path
+        self.dataset_cfg = copy.deepcopy(dataset)
+        self.denormalize_action_cfg = copy.deepcopy(denormalize_action)
+        self.norm_stats_path = norm_stats_path
+        self.requires_dataset_stats = bool(requires_dataset_stats)
+        self.allowed_missing_key_prefixes = allowed_missing_key_prefixes
         self.norm_stats_key = norm_stats_key or f'{task_suite_name}_no_noops'
-        dataset['task_suite_name'] = task_suite_name
-        dataset['norm_stats_key'] = self.norm_stats_key
-        dataset['norm_stats'] = data_stat_path
-        self._inject_checkpoint_tokenizer(dataset, ckpt_path)
-        self.dataset = build_dataset_from_cfg(dataset)
-        self.denormalize_action = build_transform_from_cfg(denormalize_action)
         self.eval_chunk_size = eval_chunk_size
         self.model_family = model_family
         self.task_suite_name = task_suite_name
@@ -558,7 +480,6 @@ class LiberoEvalRunner(BaseEvalRunner):
         self.save_rollout_videos = save_rollout_videos
         self.save_failed_rollout_videos = save_failed_rollout_videos
         self.save_multi_view_rollout_videos = save_multi_view_rollout_videos
-        self.save_action_traces = save_action_traces
         self.rollout_dir = rollout_dir
         self.run_id_suffix = run_id_suffix
         self.output_dir = (
@@ -573,43 +494,21 @@ class LiberoEvalRunner(BaseEvalRunner):
             self.device_id if result_gpu_id is None else int(result_gpu_id))
         self.controller_use_delta = controller_use_delta
 
-        if data_stat_path is not None and os.path.isfile(data_stat_path):
-            with open(data_stat_path, 'r') as f:
-                norm_stats = json.load(f)
-            self.update_model_norm_stats(norm_stats)
-        elif requires_dataset_stats:
-            overwatch.warning(
-                'WARNING: No local dataset_statistics.json file found for current checkpoint.\n'  # noqa: E501
-                'You can ignore this if you are loading the base VLA (i.e. not fine-tuned) checkpoint.'  # noqa: E501
-                'Otherwise, you may run into errors when trying to call `predict_action()` due to an absent `unnorm_key`.'  # noqa: E501
-            )
-
     def run_setup(self):
-        """Set up the evaluation environment and model."""
-        set_seed_everywhere(self.seed)
-        # API-backed policies can keep the model itself on CPU, but the
-        # distributed metric tensors below still use CUDA/NCCL. Bind every
-        # rank to its local GPU before the CPU-model early return so parallel
-        # evaluation does not put all ranks' collectives on cuda:0.
+        """Prepare the device, then create the inference runtime once."""
+        if getattr(self, '_eval_setup_done', False):
+            return
+        # Collectives remain rank-local even for API models on CPU.
         if torch.cuda.is_available():
             torch.cuda.set_device(self.device_id)
-        self.vla.eval()
-        self.vla.freeze_vision_backbone = True
-        self.vla.freeze_llm_backbone = True
-        self.vla.freeze_projector = True
-        self.vla.freeze_vlm_backbone = True
-        if self.model_build_device == 'cpu':
-            self.vla.to(device='cpu')
-            return
-
-        if self.enable_mixed_precision_training:
-            self.vla.to(
-                device=self.device_id, dtype=self.mixed_precision_dtype)
-        else:
-            self.vla.cuda(self.device_id)
+        self.setup_eval_runtime()
+        # As before, model/dataset initialization must not consume the RNG
+        # sequence used for evaluation action sampling.
+        set_seed_everywhere(self.seed)
 
     def cleanup(self) -> None:
         """Release per-suite evaluation resources before the next suite."""
+        self.close_predictor()
         self.vla = None
         self.dataset = None
         self.denormalize_action = None
@@ -626,6 +525,7 @@ class LiberoEvalRunner(BaseEvalRunner):
 
     def run(self):
         """Run the evaluation process."""
+        predictor = self.require_predictor()
         benchmark = _get_libero_benchmark()
         benchmark_dict = benchmark.get_benchmark_dict()
         task_suite = benchmark_dict[self.task_suite_name]()
@@ -769,13 +669,11 @@ class LiberoEvalRunner(BaseEvalRunner):
 
                 # Set initial states
                 obs = env.set_init_state(initial_states[trial_id])
-                is_new_episode = True
+                predictor.reset(task_description, unnorm_key=unnorm_key)
+                predictor.observe(obs, 0)
 
-                # Setup
                 t = 0
                 replay_images = []
-                action_trace = []
-                next_batch = None
 
                 overwatch.info(f'Starting episode {trial_id+1}...')
 
@@ -784,7 +682,6 @@ class LiberoEvalRunner(BaseEvalRunner):
                 task_start_times[task_id] = min(task_start_times[task_id],
                                                 episode_start)
                 done = False
-                controller_delta_applied = False
                 while t < max_steps + self.num_steps_wait:
                     # IMPORTANT: Do nothing for the first
                     # few timesteps
@@ -795,120 +692,42 @@ class LiberoEvalRunner(BaseEvalRunner):
                             get_libero_dummy_action())
                         t += 1
                         continue
-                    if next_batch is None:
-                        obs['task_description'] = task_description
-                        obs['is_new_episode'] = is_new_episode
-                        batch, replay_img = self.dataset(obs)
-                        if (self._should_collect_replay_images()
-                                and len(replay_images) == 0):
+                    output = predictor.predict_action(
+                        obs, t - self.num_steps_wait, environment=env)
+                    if output.metadata or output.status != 'ready':
+                        log_file.write(
+                            'Prediction: ' +
+                            json.dumps(output.event(), ensure_ascii=False) +
+                            '\n')
+                    if (self._should_collect_replay_images()
+                            and not replay_images):
+                        replay_images.append(
+                            self._get_replay_image(obs,
+                                                   predictor.replay_image))
+                    if output.status != 'ready':
+                        break
+                    executed_steps = 0
+                    for action_index, action in enumerate(output.actions):
+                        # Every predictor returns native commands: no second
+                        # tokenization or denormalization in the runner.
+                        obs, reward, done, info = env.step(action.tolist())
+                        executed_steps += 1
+                        t += 1
+                        terminal = done or t >= max_steps + self.num_steps_wait
+                        replay_img = predictor.observe(
+                            obs,
+                            t - self.num_steps_wait,
+                            action_index=action_index,
+                            terminal=terminal)
+                        if self._should_collect_replay_images():
                             replay_images.append(
                                 self._get_replay_image(obs, replay_img))
-                    else:
-                        batch = next_batch
-                        next_batch = None
-                    if not controller_delta_applied:
-                        configure_eval_env = getattr(self.vla,
-                                                     'configure_eval_env',
-                                                     None)
-                        controller_use_delta = getattr(self,
-                                                       'controller_use_delta',
-                                                       None)
-                        if callable(configure_eval_env):
-                            configure_eval_env(env, controller_use_delta)
-                        elif controller_use_delta is not None:
-                            raise RuntimeError(
-                                'controller_use_delta requires the VLA to '
-                                'implement configure_eval_env().')
-                        controller_delta_applied = True
-                    is_new_episode = False
-                    batch['unnorm_key'] = unnorm_key
-                    predict_kwargs = dict(batch)
-                    if self.num_inference_steps is not None:
-                        predict_kwargs['num_inference_steps'] = \
-                            self.num_inference_steps
-                    if self.inference_seed is not None:
-                        predict_kwargs['seed'] = self.inference_seed
-                    build_eval_kwargs = getattr(
-                        self.vla, 'build_eval_predict_action_kwargs', None)
-                    if callable(build_eval_kwargs):
-                        predict_kwargs.update(
-                            build_eval_kwargs(batch, env=env))
-                    with torch.autocast(
-                            'cuda',
-                            dtype=self.mixed_precision_dtype,
-                            enabled=self.enable_mixed_precision_training):
-                        with torch.no_grad():
-                            actions = self.vla.predict_action(**predict_kwargs)
-                    if len(actions.shape) == 3:
-                        actions = actions[
-                            0, :self.eval_chunk_size, :].float().cpu().numpy()
-                    else:
-                        assert len(actions.shape) == 2, \
-                            f'Unexpected action shape: {actions.shape}'
-                        actions = actions[0, None, :].float().cpu().numpy()
-                    for action in actions:
-                        eef_before = obs.get('robot0_eef_pos')
-                        gripper_before = obs.get('robot0_gripper_qpos')
-                        inputs = dict(
-                            action=action,
-                            task_suite_name=self.task_suite_name,
-                            norm_stats_key=self.norm_stats_key,
-                        )
-                        action_denormed = self.denormalize_action(inputs)
-                        obs, reward, done, info = env.step(
-                            action_denormed.tolist())
-                        after_eval_env_step = getattr(self.vla,
-                                                      'after_eval_env_step',
-                                                      None)
-                        if callable(after_eval_env_step):
-                            after_eval_env_step(action)
-                        if self.save_action_traces:
-                            action_trace.append({
-                                'step':
-                                t,
-                                'normalized_action':
-                                action.tolist(),
-                                'denormalized_action':
-                                action_denormed.tolist(),
-                                'eef_position_before':
-                                None
-                                if eef_before is None else eef_before.tolist(),
-                                'eef_position_after':
-                                None if obs.get('robot0_eef_pos') is None else
-                                obs['robot0_eef_pos'].tolist(),
-                                'gripper_before':
-                                None if gripper_before is None else
-                                gripper_before.tolist(),
-                                'gripper_after':
-                                None if obs.get('robot0_gripper_qpos') is None
-                                else obs['robot0_gripper_qpos'].tolist(),
-                                'reward':
-                                float(reward),
-                                'done':
-                                bool(done),
-                            })
                         if done:
                             total_successes += 1
                             rank_success_count += 1
-                            if self._should_collect_replay_images():
-                                replay_images.append(
-                                    self._get_replay_image(obs))
-                            next_batch = None
+                        if terminal:
                             break
-                        if self.preprocess_every_step:
-                            obs['task_description'] = task_description
-                            obs['is_new_episode'] = False
-                            batch, replay_img = self.dataset(obs)
-                            if self._should_collect_replay_images():
-                                replay_images.append(
-                                    self._get_replay_image(obs, replay_img))
-                            next_batch = batch
-                        else:
-                            if self._should_collect_replay_images():
-                                replay_images.append(
-                                    self._get_replay_image(obs))
-                            next_batch = None
-                        t += 1
+                    predictor.acknowledge(executed_steps)
                     if done:
                         break
                 total_episodes += 1
@@ -918,7 +737,6 @@ class LiberoEvalRunner(BaseEvalRunner):
                 task_episodes[task_id] += 1.0
                 task_durations[task_id] += episode_duration
                 trial_success_grid[task_id, trial_id] = float(bool(done))
-                self._write_action_trace(action_trace, task_id, trial_id)
                 if self._should_save_rollout_video(done):
                     # Keep videos with the summary/logs for this exact run,
                     # matching the standard checkpoint-eval layout:

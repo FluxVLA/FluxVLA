@@ -17,6 +17,7 @@ from pathlib import Path
 from mmengine import Config
 
 from fluxvla.engines import build_runner_from_cfg
+from fluxvla.engines.evaluation_loaders import place_robocasa_model
 from fluxvla.engines.runners import base_eval_runner, robocasa_eval_runner
 from fluxvla.engines.runners.robocasa_eval_runner import RobocasaEvalRunner
 
@@ -91,6 +92,8 @@ def test_robocasa_cpu_model_still_binds_rank_cuda_device(monkeypatch):
                         lambda: True)
     monkeypatch.setattr(robocasa_eval_runner.torch.cuda, 'set_device',
                         selected_devices.append)
+    monkeypatch.setattr(runner, 'setup_eval_runtime',
+                        lambda: place_robocasa_model(runner))
 
     runner.run_setup()
 
