@@ -19,7 +19,8 @@ import torch
 import torch.nn.functional as F
 
 from fluxvla.engines import HEADS
-from fluxvla.ops.atomic_ops import dit_block_cross, dit_block_self, vl_sa_block
+from fluxvla.ops.atomic_ops import (cross_attn_kv, dit_block_cross_kv,
+                                    dit_block_self, vl_sa_block)
 from fluxvla.ops.triton.position_embedding import \
     fused_position_embedding_add_inplace
 from .flow_matching_head import FlowMatchingHead
@@ -629,6 +630,17 @@ class FlowMatchingInferenceHead(FlowMatchingHead):
         prefix_ts_mask = self.buffers['prefix_ts_mask']
         prefix_ts_inv_mask = 1 - prefix_ts_mask
 
+        # Cross-attention K/V depend only on ``input_features``, which is
+        # fixed for the whole denoising loop. Project them once per
+        # cross-attention block here, inside the captured graph, so every
+        # replay recomputes them from the current inputs.
+        cross_kv = [
+            cross_attn_kv(input_features, self.weights['dit_cross_kv_w'][j],
+                          self.weights['dit_cross_kv_b'][j], self.dit_nh,
+                          self.dit_hd)
+            for j in range(self.weights['dit_cross_kv_w'].shape[0])
+        ]
+
         for t in range(self.num_inference_timesteps):
             t_cont = t / float(self.num_inference_timesteps)
             t_discretized = int(t_cont * self.num_timestep_buckets)
@@ -706,16 +718,16 @@ class FlowMatchingInferenceHead(FlowMatchingHead):
                         ff_hidden=self.dit_ff)
                     self_idx += 1
                 else:
-                    hidden_states = dit_block_cross(
+                    cross_k, cross_v = cross_kv[cross_idx]
+                    hidden_states = dit_block_cross_kv(
                         hidden_states,
-                        input_features,
+                        cross_k,
+                        cross_v,
                         temb,
                         self.weights['dit_norm1_linear_w'][i],
                         self.weights['dit_norm1_linear_b'][i],
                         self.weights['dit_cross_q_w'][cross_idx],
                         self.weights['dit_cross_q_b'][cross_idx],
-                        self.weights['dit_cross_kv_w'][cross_idx],
-                        self.weights['dit_cross_kv_b'][cross_idx],
                         self.weights['dit_attn_out_w'][i],
                         self.weights['dit_attn_out_b'][i],
                         self.weights['dit_ff_up_w_T'][i],
