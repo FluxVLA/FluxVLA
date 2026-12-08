@@ -18,7 +18,7 @@ the ZMQ server. A server passes versioned ``run_start``,
 ``episode_start``, ``episode_end`` and ``run_end`` events to
 ``process_event``.  The writer validates ordering, journals
 accepted events, maintains native live progress, and writes the native LIBERO,
-RoboCasa, or RoboDojo result schema selected by the evaluation config.
+PEAR, RoboCasa, or RoboDojo result schema selected by the evaluation config.
 
 The class deliberately has no transport dependency. Server adapters may
 construct it before binding sockets and later replace the default Overwatch
@@ -55,7 +55,7 @@ LIBERO_SUITE_TASK_COUNTS = {
     'libero_10': 10,
     'libero_90': 90,
 }
-REPORT_KINDS = frozenset({'libero', 'robocasa', 'robodojo'})
+REPORT_KINDS = frozenset({'libero', 'pear', 'robocasa', 'robodojo'})
 ROBOCASA_GROUP_ORDER = ('Cabinet', 'Drawer', 'Microwave', 'Generalization')
 ROBODOJO_DIMENSION_TASKS = {
     'Generalization': (
@@ -340,7 +340,7 @@ class FluxVLAEvaluationReportWriter:
             ``num_trials_per_task_overrides`` entries replace that default
             for exact task ids. LIBERO additionally requires
             ``task_suite_name``; RoboCasa requires ``task_list``.
-        report_kind: Optional explicit ``libero``, ``robocasa``, or
+        report_kind: Optional explicit ``libero``, ``pear``, ``robocasa``, or
             ``robodojo`` selector.
         logger: Optional ``Callable[[str], None]``. Defaults to Overwatch.
         feishu: Optional mapping with ``sheet_url``, ``app_id``, ``app_secret``
@@ -382,9 +382,11 @@ class FluxVLAEvaluationReportWriter:
         self.model_family = _require_string(
             _cfg_get(self.eval_config, 'model_family'),
             'eval_config.model_family')
-        self.num_trials_per_task = _require_int(
-            _cfg_get(self.eval_config, 'num_trials_per_task'),
-            'eval_config.num_trials_per_task', 1)
+        # PEAR takes its inventory from the Themis run_start manifest.
+        self.num_trials_per_task = None if self.report_kind == 'pear' else (
+            _require_int(
+                _cfg_get(self.eval_config, 'num_trials_per_task'),
+                'eval_config.num_trials_per_task', 1))
         self.num_trials_per_task_overrides = \
             _require_episode_count_overrides(
                 _cfg_get(self.eval_config,
@@ -908,11 +910,40 @@ class FluxVLAEvaluationReportWriter:
         }
 
     def _write_summary_artifacts(self, state: _RunState) -> Path:
+        if self.report_kind == 'pear':
+            return self._write_pear_summary_artifacts(state)
         if self.report_kind == 'robocasa':
             return self._write_robocasa_summary_artifacts(state)
         if self.report_kind == 'robodojo':
             return self._write_robodojo_summary_artifacts(state)
         return self._write_libero_summary_artifacts(state)
+
+    def _write_pear_summary_artifacts(self, state: _RunState) -> Path:
+
+        def counts(episodes, expected):
+            completed = len(episodes)
+            successes = sum(episode['success'] for episode in episodes)
+            return dict(
+                expected_episodes=expected,
+                completed_episodes=completed,
+                successes=successes,
+                success_rate=successes / completed if completed else None)
+
+        by_task = defaultdict(list)
+        for episode in state.episodes:
+            by_task[episode['task_id']].append(episode)
+        summary = dict(
+            benchmark='pear',
+            task_suite_name=self.task_suite_name,
+            **counts(state.episodes, state.start['total_episodes']),
+            tasks={
+                task: counts(by_task[task], expected)
+                for task, expected in
+                state.start['episodes_per_task_by_task'].items()
+            })
+        path = state.run_dir / 'summary.json'
+        _write_json_atomic(path, summary)
+        return path
 
     def _write_libero_summary_artifacts(self, state: _RunState) -> Path:
         grouped = defaultdict(list)

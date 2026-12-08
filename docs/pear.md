@@ -17,7 +17,7 @@ to execute that action. The evaluated policy is the hosted PEAR checkpoint.
 | ---------------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------- |
 | `scripts/eval_pear_robodojo.py`                                  | FluxVLA calls the PEAR policy and steps RoboDojo / Isaac Sim directly | PEAR's `pickup_align_all.json` manifest  |
 | `scripts/eval.py` with a PEAR LIBERO config                      | FluxVLA's `LiberoEvalRunner`                                          | Selected LIBERO suite and initial states |
-| `scripts/distributed_zmq_server.py` with the PEAR serving config | FluxThemis can schedule episodes and call FluxVLA over ZMQ            | Themis evaluation config                 |
+| `scripts/distributed_zmq_server.py` with the PEAR serving config | FluxThemis schedules PEAR episodes and calls FluxVLA over ZMQ         | PEAR's `pickup_align_all.json` manifest  |
 
 The upstream PEAR evaluation program is `pear.eval.embodied`. Its published
 Ray recipe and the standalone FluxVLA driver are documented in section 3.2.
@@ -175,21 +175,33 @@ recipe runs `python -m pear.eval.embodied`. The FluxVLA RL launcher also
 selects that module with `--mode eval`. Its episode list, sample count and
 checkpoint step must match the intended evaluation. [Upstream evaluation recipe](https://github.com/mit-han-lab/pear/blob/88675f7f3bea834d474fe33d41bb294b1798a1bc/examples/eval/eval_robodojo.sh)
 
-### 3.3 Serving PEAR to FluxThemis
+### 3.3 Paired PEAR evaluation with FluxThemis
 
-FluxVLA can also expose the policy as a ZMQ service. Start CPU policy workers
-that forward model requests to vLLM. The default frontend port is 15555.
+On the model host, point `PEAR_BASE_URL` at the running checkpoint and start
+the FluxVLA ZMQ service. The frontend listens on port 15555.
 
 ```bash
-torchrun --standalone --nproc-per-node=4 scripts/distributed_zmq_server.py \
-  --config configs/pear/qwen3_8_27b_pear_robodojo_inference.py
+torchrun --standalone --nproc-per-node=2 scripts/distributed_zmq_server.py \
+  --config configs/pear/qwen3_8_27b_pear_robodojo_inference.py \
+  --request-timeout-s 1500
 ```
 
-FluxThemis schedules the environment and sends `episode_id` and `sequence`.
-FluxVLA retains the model history on the worker handling that episode and
-returns end-effector action chunks. The optional Themis example selects
-`task_name='all'` and uses per-task trial quotas. That selection and scoring
-protocol differ from PEAR's 328-entry manifest. [Serving configuration](../configs/pear/qwen3_8_27b_pear_robodojo_inference.py)
+On the simulator host, in the paired FluxThemis checkout with its Isaac
+environment and PEAR source available, run one layout, then the complete suite.
+
+```bash
+bash scripts/run_evaluation.sh --config configs/pear/remote.yaml --smoke
+bash scripts/run_evaluation.sh --config configs/pear/remote.yaml --full
+```
+
+FluxThemis reads the released pickup/alignment manifest, sends the instruction,
+three ordered, losslessly encoded RGB views and the measured PEAR state. FluxVLA keeps one chat
+history per episode and returns one action in PEAR schema order. The official
+PEAR controller executes the action and the simulator supplies the next state
+and terminal reward. A model stop ends the episode without executing an
+extra action. On the model host, `summary.json` records the expected and
+completed episode counts, successes and success rates overall and per task.
+The full manifest has 328 episodes. [FluxThemis setup and protocol](https://github.com/FluxVLA/FluxThemis/blob/main/docs/pear.md)
 
 ## 4. Agentic RL Post-Training (4-Stage Curriculum)
 

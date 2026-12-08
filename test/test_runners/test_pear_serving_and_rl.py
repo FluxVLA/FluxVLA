@@ -370,3 +370,50 @@ def test_pear_rl_train_cli_and_consolidated_export(tmp_path, capsys):
     assert (target_dir / 'chat_template.jinja').is_file()
     with pytest.raises(FileExistsError):
         _export_mod.export_consolidated_pear_checkpoint(step_dir, target_dir)
+
+
+def test_pear_partial_report_uses_the_scheduled_inventory(tmp_path):
+    cfg = Config.fromfile(
+        str(ROOT / 'configs/pear/qwen3_8_27b_pear_robodojo_inference.py'))
+    writer = FluxVLAEvaluationReportWriter(
+        result_root=tmp_path,
+        config_path=cfg.filename,
+        ckpt_path=None,
+        eval_config=cfg['eval'])
+    writer.process_event(
+        'run_start',
+        request_id='start',
+        run_session_id='partial',
+        sequence=1,
+        payload=dict(
+            schema_version='1.0',
+            run_name='partial',
+            base_seed=0,
+            episodes_per_task=1,
+            max_episode_steps=20,
+            total_tasks=1,
+            total_episodes=2,
+            episodes_per_task_by_task={'general_pickup': 2},
+            tasks=[
+                dict(
+                    task_id='general_pickup',
+                    task_index=0,
+                    metadata=dict(benchmark='pear'))
+            ]))
+    response = writer.process_event(
+        'run_end',
+        request_id='end',
+        run_session_id='partial',
+        sequence=2,
+        payload=dict(
+            status='interrupted',
+            completed_episodes=0,
+            total_episodes=2,
+            finished_at='2026-10-10T00:00:00+00:00',
+            duration_s=0.0))
+    report = json.loads(
+        (Path(response['run_dir']) / 'summary.json').read_text())
+    assert report['completed_episodes'] == 0
+    assert report['expected_episodes'] == 2
+    assert report['success_rate'] is None
+    assert report['tasks']['general_pickup']['expected_episodes'] == 2

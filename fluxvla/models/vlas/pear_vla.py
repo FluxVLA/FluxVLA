@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 
 from fluxvla.engines import VLAS, initialize_overwatch
+from fluxvla.policies.vla_policy import PolicyStop
 from . import pear_protocol as pear
 from .openai_trace import OpenAITraceWriter
 from .pear_controllers import (PearLiberoMotionController,
@@ -42,7 +43,7 @@ from .pear_controllers import (PearLiberoMotionController,
 from .pear_cot_recorder import PearTurnTrace, write_pear_episode_artifacts
 from .pear_protocol import (InvalidPearActionError, PearAssistantTurn,
                             PearEpisodeSession, PearTurnFrame, PearUserTurn,
-                            encode_pear_jpeg_data_url, format_pear_turn_text,
+                            encode_pear_image_data_url, format_pear_turn_text,
                             parse_pear_response,
                             parse_vllm_context_length_error,
                             render_pear_system_prompt, swap_libero_left_right)
@@ -114,6 +115,7 @@ class _PearVLLMBasePolicy(nn.Module):
         retry_backoff: float = 1.0,
         action_parse_retries: int = 1,
         jpeg_quality: int = 90,
+        image_format: str = 'JPEG',
         image_horizon: Optional[int] = None,
         use_image_uuid_cache: bool = False,
         use_cache_salt: bool = False,
@@ -195,6 +197,9 @@ class _PearVLLMBasePolicy(nn.Module):
         self.max_retries = int(max_retries)
         self.retry_backoff = float(retry_backoff)
         self.action_parse_retries = max(0, int(action_parse_retries))
+        self.image_format = image_format.upper()
+        if self.image_format not in ('JPEG', 'PNG'):
+            raise ValueError('PEAR image_format must be JPEG or PNG')
         self.jpeg_quality = int(jpeg_quality)
         self.image_horizon = (None
                               if image_horizon is None else int(image_horizon))
@@ -427,8 +432,10 @@ class _PearVLLMBasePolicy(nn.Module):
         frames = tuple(
             PearTurnFrame(
                 camera_name=name,
-                data_url=encode_pear_jpeg_data_url(
-                    img, jpeg_quality=self.jpeg_quality),
+                data_url=encode_pear_image_data_url(
+                    img,
+                    image_format=self.image_format,
+                    jpeg_quality=self.jpeg_quality),
             ) for name, img in zip(camera_names, images))
         user_turn = PearUserTurn(
             text=format_pear_turn_text(state_json, num_cameras=len(frames)),
@@ -917,10 +924,10 @@ class PearRobodojoPolicy(_PearVLLMBasePolicy):
     ) -> None:
         super().__init__(environment_prompt=environment_prompt, **kwargs)
         action_mode = str(action_mode).strip().lower()
-        if action_mode not in ('ee', 'joint'):
+        if action_mode not in ('ee', 'joint', 'pear'):
             raise ValueError(
                 f'Unsupported RoboDojo action_mode {action_mode!r}; '
-                "expected 'ee' or 'joint'.")
+                "expected 'ee', 'joint' or 'pear'.")
         if int(settle_steps) < 0:
             raise ValueError('settle_steps must be >= 0.')
         if int(max_chunk_steps) <= 0:
@@ -1018,16 +1025,17 @@ class PearRobodojoPolicy(_PearVLLMBasePolicy):
         self,
         images: Sequence[Any],
         task_description: str,
-        left_ee_pose: Any,
-        right_ee_pose: Any,
-        left_gripper_qpos: Any,
-        right_gripper_qpos: Any,
+        left_ee_pose: Any = None,
+        right_ee_pose: Any = None,
+        left_gripper_qpos: Any = None,
+        right_gripper_qpos: Any = None,
         states: Any = None,
         image_names: Optional[Sequence[str]] = None,
         reset_history: bool = False,
         episode_id: Optional[str] = None,
+        pear_state: Any = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | PolicyStop:
         del kwargs
         task_text = self._unbatch_text(task_description)
         ep_key = str(episode_id or 'default')
@@ -1037,37 +1045,39 @@ class PearRobodojoPolicy(_PearVLLMBasePolicy):
             reset_history=bool(reset_history),
         )
 
-        left_pose = self._unbatch_array(left_ee_pose).astype(
-            np.float64).reshape(7)
-        right_pose = self._unbatch_array(right_ee_pose).astype(
-            np.float64).reshape(7)
-        left_grip = float(
-            np.asarray(self._unbatch_array(left_gripper_qpos)).reshape(-1)[0])
-        right_grip = float(
-            np.asarray(self._unbatch_array(right_gripper_qpos)).reshape(-1)[0])
-
-        if episode.llm_calls >= self.max_llm_calls:
-            if not episode.budget_warned:
-                overwatch.warning(
-                    f'PEAR RoboDojo turn budget ({self.max_llm_calls}) '
-                    'exhausted; holding current pose.')
-                episode.budget_warned = True
-            zero_action = {
-                part: {q: 0.0
-                       for q in keys}
-                for part, keys in PearRobodojoMotionController.SCHEMA.items()
-            }
-            ee_chunk, _, _ = PearRobodojoMotionController.plan_ee_chunk(
+        controller = PearRobodojoMotionController
+        native = self.action_mode == 'pear'
+        if native:
+            values = self._unbatch_array(pear_state)
+            if values.shape != (14, ) or not np.isfinite(values).all():
+                raise ValueError(
+                    'pear_state must contain 14 finite quantities')
+            it = iter(values)
+            state_json = pear.round_pear_state(
+                {
+                    part: {key: next(it)
+                           for key in keys}
+                    for part, keys in controller.SCHEMA.items()
+                }, controller.DECIMAL_N_BY_QUANTITY)
+        else:
+            left_pose = self._unbatch_array(left_ee_pose).reshape(7)
+            right_pose = self._unbatch_array(right_ee_pose).reshape(7)
+            left_grip = float(self._unbatch_array(left_gripper_qpos).flat[0])
+            right_grip = float(self._unbatch_array(right_gripper_qpos).flat[0])
+            state_json = controller.state(
                 left_link_pose=left_pose,
                 right_link_pose=right_pose,
                 left_gripper_01=left_grip,
-                right_gripper_01=right_grip,
-                action=zero_action,
-                prev_left_grip_cmd=episode.left_grip_cmd,
-                prev_right_grip_cmd=episode.right_grip_cmd,
-                settle_steps=0,
-                max_steps=1,
-            )
+                right_gripper_01=right_grip)
+
+        action = None
+        if episode.llm_calls >= self.max_llm_calls:
+            if native:
+                return PolicyStop('blocked', 'pear_turn_limit')
+            if not episode.budget_warned:
+                overwatch.warning(
+                    f'PEAR episode {ep_key!r} reached its turn limit')
+                episode.budget_warned = True
         else:
             raw_images = self._unbatch_images(images)
             cam_names = [
@@ -1075,69 +1085,71 @@ class PearRobodojoPolicy(_PearVLLMBasePolicy):
                 for name in self._unbatch_names(image_names, self.camera_names,
                                                 len(raw_images))
             ]
-            state_json = PearRobodojoMotionController.state(
-                left_link_pose=left_pose,
-                right_link_pose=right_pose,
-                left_gripper_01=left_grip,
-                right_gripper_01=right_grip,
-            )
             try:
                 action = self._query_pear_action(
                     session=episode.session,
                     state_json=state_json,
                     images=raw_images,
                     camera_names=cam_names,
-                    schema=PearRobodojoMotionController.SCHEMA,
+                    schema=controller.SCHEMA,
                     task_description=task_text,
                 )
             except InvalidPearActionError as exc:
                 episode.llm_calls = self.max_llm_calls
-                episode.budget_warned = True
-                overwatch.warning(
-                    f'PEAR RoboDojo episode {ep_key!r} exhausted '
-                    f'action_parse_retries ({self.action_parse_retries}); '
-                    f'holding current pose: {exc}')
-                zero_action = {
-                    part: {q: 0.0
-                           for q in keys}
-                    for part, keys in
-                    PearRobodojoMotionController.SCHEMA.items()
-                }
-                ee_chunk, _, _ = PearRobodojoMotionController.plan_ee_chunk(
-                    left_link_pose=left_pose,
-                    right_link_pose=right_pose,
-                    left_gripper_01=left_grip,
-                    right_gripper_01=right_grip,
-                    action=zero_action,
-                    prev_left_grip_cmd=episode.left_grip_cmd,
-                    prev_right_grip_cmd=episode.right_grip_cmd,
-                    settle_steps=0,
-                    max_steps=1,
-                )
+                overwatch.warning(f'PEAR episode {ep_key!r}: {exc}')
+                if native:
+                    if isinstance(exc, _PearEpisodeExhaustedError):
+                        if exc.finish_reason == 'timeout':
+                            # Transport failures have no benchmark outcome.
+                            raise TimeoutError(
+                                'PEAR inference deadline exceeded') from exc
+                        return PolicyStop('blocked', exc.finish_reason)
+                    if self.last_response_metadata.get(
+                            'finish_reason') == 'length':
+                        return PolicyStop('blocked', 'pear_length_limit')
+                    return PolicyStop('failed', 'pear_invalid_action')
             else:
                 episode.llm_calls += 1
                 episode.last_action = action
-                overwatch.info(f'PEAR RoboDojo turn {episode.llm_calls}/'
-                               f'{self.max_llm_calls}: {action}')
 
-                ee_chunk, left_cmd, right_cmd = (
-                    PearRobodojoMotionController.plan_ee_chunk(
-                        left_link_pose=left_pose,
-                        right_link_pose=right_pose,
-                        left_gripper_01=left_grip,
-                        right_gripper_01=right_grip,
-                        action=action,
-                        prev_left_grip_cmd=episode.left_grip_cmd,
-                        prev_right_grip_cmd=episode.right_grip_cmd,
-                        settle_steps=self.settle_steps,
-                        max_steps=self.max_chunk_steps,
-                    ))
+        if native:
+            # The upstream loop tests the response mask before executing
+            # even a valid JSON block. Include subsequent observation tokens.
+            session = episode.session
+            if (self.response_budget is not None
+                    and session.initial_prompt_tokens is not None
+                    and session.last_completed_prompt_tokens +
+                    session.last_completed_output_tokens -
+                    session.initial_prompt_tokens >= self.response_budget):
+                return PolicyStop('blocked', 'pear_response_budget')
+            out_chunk = np.asarray([[
+                action[part][key] for part, keys in controller.SCHEMA.items()
+                for key in keys
+            ]],
+                                   dtype=np.float32)
+        else:
+            hold = action is None
+            if hold:
+                action = {
+                    part: dict.fromkeys(keys, 0.0)
+                    for part, keys in controller.SCHEMA.items()
+                }
+            ee_chunk, left_cmd, right_cmd = controller.plan_ee_chunk(
+                left_link_pose=left_pose,
+                right_link_pose=right_pose,
+                left_gripper_01=left_grip,
+                right_gripper_01=right_grip,
+                action=action,
+                prev_left_grip_cmd=episode.left_grip_cmd,
+                prev_right_grip_cmd=episode.right_grip_cmd,
+                settle_steps=0 if hold else self.settle_steps,
+                max_steps=1 if hold else self.max_chunk_steps)
+            if not hold:
                 episode.left_grip_cmd = left_cmd
                 episode.right_grip_cmd = right_cmd
-
-        out_chunk = (
-            self._ee_chunk_to_joint_chunk(ee_chunk, states)
-            if self.action_mode == 'joint' else ee_chunk)
+            out_chunk = (
+                self._ee_chunk_to_joint_chunk(ee_chunk, states)
+                if self.action_mode == 'joint' else ee_chunk)
         if (self._last_trace_call is not None
                 and self.trace_writer is not None):
             self.trace_writer.finish_call(self._last_trace_call, out_chunk)

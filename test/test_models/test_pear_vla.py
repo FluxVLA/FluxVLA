@@ -1625,3 +1625,64 @@ def test_pear_multiturn_turn18_context_budget_and_http400_clamp(
     assert seen_calls[0][0].startswith('http://127.0.0.1:18000/v1')
     assert seen_calls[1][0].startswith('http://127.0.0.1:18001/v1')
     assert seen_calls[2][1] == 260096 - 118448 - 16
+
+
+def test_pear_native_policy_executes_one_decision_or_stops(monkeypatch):
+    config = Config.fromfile(
+        str(ROOT / 'configs/pear/qwen3_8_27b_pear_robodojo_inference.py'))
+    model = build_vla_from_cfg(config.inference_model)
+    dataset = build_dataset_from_cfg(config.eval.dataset)
+    state = np.arange(14, dtype=np.float64)
+    source = {
+        k: np.full((8, 10, 3), i, dtype=np.uint8)
+        for i, k in enumerate(config.themis.transport.image_keys)
+    }
+    batch, _ = dataset(
+        dict(source, task_description='pick up the block', pear_state=state))
+    batch['episode_id'] = 'case:1'
+    values = iter(range(-6, 8))
+    action = {
+        p: {k: next(values)
+            for k in keys}
+        for p, keys in PearRobodojoMotionController.SCHEMA.items()
+    }
+    answer = _chat_completion('```json\n' + json.dumps(action) + '\n```')
+    answer['usage'] = dict(prompt_tokens=256, completion_tokens=30)
+    calls = []
+
+    def complete(body, *, session):
+        calls.append(body['messages'])
+        return answer
+
+    monkeypatch.setattr(model._policy, '_post_json', complete)
+    predicted = model.predict_action(**batch)
+    np.testing.assert_equal(predicted.numpy()[0], [np.arange(-6, 8)])
+    content = calls[0][-1]['content']
+    assert [c['text'] for c in content if c['type'] == 'text'
+            ][1:] == ['[head]', '[left_wrist]', '[right_wrist]']
+    assert all(c['image_url']['url'].startswith('data:image/png;base64,')
+               for c in content if c['type'] == 'image_url')
+    assert json.loads(content[0]['text'].split('\n')[0])['left_gripper'] == {
+        'width': 12.0
+    }
+    model._policy.max_llm_calls = 1
+    assert model.predict_action(**batch).reason == 'pear_turn_limit'
+    assert len(calls) == 1
+
+    batch['reset_history'] = True
+    model._policy.response_budget = 30
+    assert model.predict_action(**batch).reason == 'pear_response_budget'
+    model._policy.response_budget = 1000
+    answer['choices'][0]['message']['content'] = 'unparseable'
+    assert model.predict_action(**batch).reason == 'pear_invalid_action'
+
+    # Losing a model endpoint is an infrastructure error, without an action
+    # or a scored policy stop.
+    monkeypatch.undo()
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError('test endpoint timed out')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', timeout)
+    with pytest.raises(TimeoutError, match='inference deadline'):
+        model.predict_action(**batch)

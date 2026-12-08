@@ -339,12 +339,13 @@ def parse_pear_response(
     return validated, answer, reasoning
 
 
-def encode_pear_jpeg_data_url(
+def encode_pear_image_data_url(
     image: Any,
     *,
+    image_format: str = 'JPEG',
     jpeg_quality: int = 90,
 ) -> str:
-    """Encode an RGB uint8/float array or Tensor as a base64 JPEG data URL."""
+    """Encode a PEAR camera frame for the chat endpoint."""
     if isinstance(image, torch.Tensor):
         array = image.detach().cpu().numpy()
     else:
@@ -361,9 +362,14 @@ def encode_pear_jpeg_data_url(
             array = np.clip(array, 0.0, 255.0).astype(np.uint8)
     pil_image = Image.fromarray(np.ascontiguousarray(array), mode='RGB')
     buffer = io.BytesIO()
-    pil_image.save(buffer, format='JPEG', quality=int(jpeg_quality))
+    options = {'quality': int(jpeg_quality)} if image_format == 'JPEG' else {}
+    pil_image.save(buffer, format=image_format, **options)
     encoded = base64.b64encode(buffer.getvalue()).decode('ascii')
-    return f'data:image/jpeg;base64,{encoded}'
+    return f'data:image/{image_format.lower()};base64,{encoded}'
+
+
+def encode_pear_jpeg_data_url(image: Any, *, jpeg_quality: int = 90) -> str:
+    return encode_pear_image_data_url(image, jpeg_quality=jpeg_quality)
 
 
 @dataclass

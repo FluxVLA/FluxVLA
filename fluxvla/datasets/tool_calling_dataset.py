@@ -312,6 +312,23 @@ class PearRobodojoDataset:
 
     def __call__(self, inputs: Dict[str, Any]):
         images = self._extract_images(inputs)
+        task_description = str(
+            inputs.get('task_description',
+                       inputs.get('task', inputs.get('instruction', ''))))
+        batch = {
+            'images': images,
+            'image_names': list(self.camera_names),
+            'task_description': task_description,
+            'reset_history': bool(inputs.get('is_new_episode', False)),
+        }
+        if inputs.get('episode_id') is not None:
+            batch['episode_id'] = str(inputs['episode_id'])
+        self.last_debug = {'task_description': task_description}
+        if 'pear_state' in inputs:
+            self.last_raw_state = None
+            batch['pear_state'] = np.asarray(inputs['pear_state'])
+            return batch, images[0]
+
         state_block = inputs.get('state')
 
         states = inputs.get('states')
@@ -377,25 +394,14 @@ class PearRobodojoDataset:
                 'PearRobodojoDataset requires left_gripper_qpos and '
                 'right_gripper_qpos.')
 
-        task_description = str(
-            inputs.get('task_description',
-                       inputs.get('task', inputs.get('instruction', ''))))
         if states_arr is not None:
             self.last_raw_state = states_arr.copy()
-        self.last_debug = {'task_description': task_description}
 
-        batch = {
-            'images': images,
-            'image_names': list(self.camera_names),
-            'task_description': task_description,
-            'left_ee_pose': left_ee.copy(),
-            'right_ee_pose': right_ee.copy(),
-            'left_gripper_qpos': left_grip.copy(),
-            'right_gripper_qpos': right_grip.copy(),
-            'reset_history': bool(inputs.get('is_new_episode', False)),
-        }
+        batch.update(
+            left_ee_pose=left_ee.copy(),
+            right_ee_pose=right_ee.copy(),
+            left_gripper_qpos=left_grip.copy(),
+            right_gripper_qpos=right_grip.copy())
         if states_arr is not None:
             batch['states'] = states_arr.copy()
-        if inputs.get('episode_id') is not None:
-            batch['episode_id'] = str(inputs['episode_id'])
         return batch, images[0]

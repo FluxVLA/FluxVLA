@@ -21,13 +21,13 @@ import random
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
+from fluxvla.policies.vla_policy import PolicyStop
 from ...utils.root import RUNNERS
 from ..policy_runner import (PolicyModelAdapter, PolicyRunnerMixin,
                              resolve_policy_options)
@@ -45,19 +45,6 @@ def _validate_policy_execution(policy, adapter, execution):
             or adapter is not None):
         raise ValueError('per_request requires HierarchicalPolicy with '
                          'completion_mode=disabled and no observation_adapter')
-
-
-@dataclass(frozen=True)
-class PolicyStop:
-    """A non-executing policy result, not an inference/server exception.
-
-    ``completed`` is agent-declared completion, not simulator verification.
-    Themis records both separately, saves artifacts and advances to the next
-    job without executing more actions or vetoing the agent's stop.
-    """
-
-    status: str
-    reason: str
 
 
 @RUNNERS.register_module()
@@ -372,6 +359,8 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
         inference_time_s = time.perf_counter() - started
+        if isinstance(raw_actions, PolicyStop):
+            return raw_actions, inference_time_s
         request_context = {}
         raw_state = getattr(self.dataset, 'last_raw_state', None)
         if raw_state is not None:
