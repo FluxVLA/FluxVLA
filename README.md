@@ -1204,7 +1204,7 @@ If you use VLM-based SARM annotation, place the official SARM VLM under `./check
 <summary><b>Supports different VLA and WAM models</b></summary>
 
 - **VLA models:** OpenVLA, LlavaVLA, SmolVLA, X-VLA, GR00T N1.5, GR00T N1.7, Pi0, and Pi0.5.
-- **WAM models:** DreamZero, FastWAM (including IDM and Joint variants), Cosmos3 (Nano, Super, and Edge), and DiT4DiT.
+- **WAM models:** DreamZero, FastWAM (including IDM and Joint variants), [FluxVLA-WAM for HandsOn](docs/remote_inference_serving.md#handson-openwam), Cosmos3 (Nano, Super, and Edge), and DiT4DiT.
 
 </details>
 
