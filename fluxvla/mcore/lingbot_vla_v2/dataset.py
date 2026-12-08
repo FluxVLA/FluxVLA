@@ -148,10 +148,9 @@ class LingBotReplayIterableDataset:
         start_iteration: int = 0,
         repeat: bool = True,
     ) -> None:
-        from fluxvla.datasets.lingbot_teacher_cache import \
-            LingBotTeacherCacheDataset
+        from fluxvla.datasets.teacher_cache import TeacherCacheDataset
 
-        self.dataset = LingBotTeacherCacheDataset(
+        self.dataset = TeacherCacheDataset(
             manifest_path=manifest_path,
             cache_in_memory=False,
             validate_targets=True,
@@ -222,7 +221,11 @@ def build_lingbot_datasets(args):
         'sampler_seed': getattr(args, 'lingbot_sampler_seed', 0),
     }
     if mode == 'online':
-        from fluxvla.datasets.lingbot_vla_v2 import LingBotParquetDataset
+        # Import registers the LingBot transforms before the shared reader
+        # builds them from the configs below.
+        import fluxvla.transforms.lingbot_online  # noqa: F401
+        from fluxvla.datasets.lingbot_vla_v2 import parquet_reader_type
+        from fluxvla.engines.utils.builder import build_dataset_from_cfg
 
         data_path = getattr(args, 'lingbot_data_path', None)
         norm_stats = getattr(args, 'lingbot_norm_stats', None)
@@ -230,20 +233,46 @@ def build_lingbot_datasets(args):
             raise ValueError('--lingbot-data-path is required in online mode')
         if not norm_stats:
             raise ValueError('--lingbot-norm-stats is required in online mode')
-        dataset = LingBotParquetDataset(
-            video_backend=getattr(args, 'lingbot_video_backend', 'torchcodec'),
-            resize_dtype=getattr(args, 'lingbot_resize_dtype', 'float32'),
-            data_path=data_path,
-            norm_stats_path=norm_stats,
-            tokenizer_path=args.lingbot_tokenizer_path,
-            action_horizon=getattr(args, 'lingbot_action_horizon', 50),
-            image_size=getattr(args, 'lingbot_image_size', 256),
-            tokenizer_max_length=getattr(args, 'lingbot_tokenizer_max_length',
-                                         72),
-            use_future_images=getattr(args, 'lingbot_use_future_images', True),
-            return_teacher_images=False,
-            flow_rng_seed=getattr(args, 'lingbot_flow_rng_seed', None),
-        )
+        action_horizon = getattr(args, 'lingbot_action_horizon', 50)
+        dataset = build_dataset_from_cfg(
+            dict(
+                type=parquet_reader_type(data_path),
+                data_root_path=data_path,
+                action_key='action',
+                action_window_size=action_horizon,
+                window_start_idx=0,
+                frame_window_size=2,
+                frame_sample_stride=action_horizon - 1,
+                expose_index=True,
+                task_filter_policy='preserve',
+                seed_workers_by_dp_rank=True,
+                transforms=[
+                    dict(
+                        type='LingBotParquetInputs',
+                        video_backend=getattr(args, 'lingbot_video_backend',
+                                              'torchcodec'),
+                        resize_dtype=getattr(args, 'lingbot_resize_dtype',
+                                             'float32'),
+                        action_horizon=action_horizon,
+                        image_size=getattr(args, 'lingbot_image_size', 256),
+                        use_future_images=getattr(args,
+                                                  'lingbot_use_future_images',
+                                                  True),
+                    ),
+                    dict(
+                        type='LingBotSampleTransform',
+                        norm_stats_path=norm_stats,
+                        tokenizer_path=args.lingbot_tokenizer_path,
+                        action_horizon=action_horizon,
+                        tokenizer_max_length=getattr(
+                            args, 'lingbot_tokenizer_max_length', 72),
+                        return_teacher_images=False,
+                        model_dtype=torch.bfloat16,
+                        flow_rng_seed=getattr(args, 'lingbot_flow_rng_seed',
+                                              None),
+                    ),
+                ],
+            ))
         online_common = {
             **common,
             'dataset': dataset,

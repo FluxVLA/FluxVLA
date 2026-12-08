@@ -25,6 +25,54 @@ class _Unregistered:
         return lambda cls: cls
 
 
+def _build_lingbot_dataset(data_path, stats, tokenizer, video_backend,
+                           resize_dtype):
+    """Compose the shared Parquet reader with the LingBot transforms."""
+    import json
+    from pathlib import Path
+
+    from fluxvla.engines import build_dataset_from_cfg
+
+    root = Path(data_path).expanduser().resolve()
+    info = json.loads((root / 'meta/info.json').read_text(encoding='utf-8'))
+    version = str(info.get('codebase_version', ''))
+    if version.startswith('v2.'):
+        reader = 'ParquetDataset'
+    elif version.startswith('v3.'):
+        reader = 'ParquetDatasetV3'
+    else:
+        raise ValueError(f'Unsupported LeRobot codebase_version: {version!r}')
+    return build_dataset_from_cfg(
+        dict(
+            type=reader,
+            data_root_path=str(root),
+            action_key='action',
+            action_window_size=50,
+            window_start_idx=0,
+            frame_window_size=2,
+            frame_sample_stride=49,
+            expose_index=True,
+            task_filter_policy='preserve',
+            transforms=[
+                dict(
+                    type='LingBotParquetInputs',
+                    video_backend=video_backend,
+                    resize_dtype=resize_dtype,
+                    action_horizon=50,
+                    image_size=256,
+                    use_future_images=True),
+                dict(
+                    type='LingBotSampleTransform',
+                    norm_stats_path=str(stats),
+                    tokenizer_path=str(tokenizer),
+                    action_horizon=50,
+                    tokenizer_max_length=72,
+                    return_teacher_images=True,
+                    model_dtype='bfloat16',
+                    flow_rng_seed=42),
+            ]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -51,8 +99,8 @@ def main():
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
 
-    from fluxvla.datasets.lingbot_vla_v2 import LingBotParquetDataset
-    from fluxvla.datasets.lingbot_vla_v2.flow_rng import sample_flow_by_index
+    from fluxvla.transforms.lingbot_online import \
+        _sample_flow_by_index as sample_flow_by_index
 
     root = Path(__file__).resolve().parents[1]
     git = ['git', '-c', f'safe.directory={root}', '-C', str(root)]
@@ -64,10 +112,23 @@ def main():
             'lingbot_vla_v2/online_dataset.py'
         ],
         text=True)
+    # Pin the flow-target formula behaviorally; the module moved into the
+    # transfer transform, so the historical source is the oracle.
     flow_path = 'fluxvla/datasets/lingbot_vla_v2/flow_rng.py'
-    reference_flow = subprocess.check_output(
-        git + ['show', f'{reference_commit}:{flow_path}'])
-    if reference_flow != (root / flow_path).read_bytes():
+    reference_flow_source = subprocess.check_output(
+        git + ['show', f'{reference_commit}:{flow_path}'], text=True)
+    reference_flow_scope = {}
+    exec(
+        compile(reference_flow_source, '<reference flow_rng>', 'exec'),
+        reference_flow_scope)
+    probe = torch.tensor([0, 1, 7, 11, 42])
+    expected_noise, expected_time = reference_flow_scope[
+        'sample_flow_by_index'](
+            probe, (len(probe), 3, 5), seed=42)
+    actual_noise, actual_time = sample_flow_by_index(
+        probe, (len(probe), 3, 5), seed=42)
+    if not (torch.equal(expected_noise, actual_noise)
+            and torch.equal(expected_time, actual_time)):
         raise ValueError(
             'Reference flow RNG differs; use a separate pinned flow oracle '
             'before comparing inputs')
@@ -89,10 +150,8 @@ def main():
         return_teacher_images=True,
         flow_rng_seed=42)
     before = scope['LingBotOnlineDataset'](**kwargs)
-    after = LingBotParquetDataset(
-        **kwargs,
-        video_backend=args.video_backend,
-        resize_dtype=args.resize_dtype)
+    after = _build_lingbot_dataset(args.data, args.stats, args.tokenizer,
+                                   args.video_backend, args.resize_dtype)
     if len(before) != len(after):
         raise AssertionError('Dataset length changed')
     indices = args.indices
@@ -172,11 +231,11 @@ def main():
                         for k, v in result.items() if k != 'records'}),
             flush=True)
     files = [
-        'fluxvla/datasets/lingbot_vla_v2/parquet_dataset.py',
         'fluxvla/datasets/parquet_dataset.py',
         'fluxvla/datasets/parquet_dataset_v3.py',
         'fluxvla/datasets/utils/video_decode.py',
-        'fluxvla/transforms/lingbot_online.py', flow_path
+        'fluxvla/transforms/lingbot_online.py',
+        'configs/lingbot_vla_v2/lingbot_vla_v2_online_flow_only_100.py'
     ]
     report = dict(
         reference_commit=reference_commit,

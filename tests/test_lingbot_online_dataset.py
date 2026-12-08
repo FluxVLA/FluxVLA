@@ -189,11 +189,11 @@ def test_flow_targets_are_stable_per_sample_index(norm_stats):
 
 
 def test_flow_rng_is_independent_of_batch_order():
-    from fluxvla.datasets.lingbot_vla_v2.flow_rng import sample_flow_by_index
+    from fluxvla.transforms.lingbot_online import _sample_flow_by_index
 
     indices = torch.tensor([11, 4])
-    noise_a, time_a = sample_flow_by_index(indices, (2, 3, 5), seed=7)
-    noise_b, time_b = sample_flow_by_index(indices.flip(0), (2, 3, 5), seed=7)
+    noise_a, time_a = _sample_flow_by_index(indices, (2, 3, 5), seed=7)
+    noise_b, time_b = _sample_flow_by_index(indices.flip(0), (2, 3, 5), seed=7)
     torch.testing.assert_close(noise_a[0], noise_b[1])
     torch.testing.assert_close(time_a[0], time_b[1])
 

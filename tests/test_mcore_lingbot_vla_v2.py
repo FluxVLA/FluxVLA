@@ -311,7 +311,7 @@ def test_mcore_model_preserves_local_expert_marker_when_ep_enabled():
 
 def test_replay_dataset_matches_distributed_sampler_order(
         tmp_path, monkeypatch):
-    import fluxvla.datasets.lingbot_teacher_cache as dataset_module
+    import fluxvla.datasets.teacher_cache as dataset_module
     from fluxvla.mcore.lingbot_vla_v2.dataset import \
         LingBotReplayIterableDataset
 
@@ -326,8 +326,7 @@ def test_replay_dataset_matches_distributed_sampler_order(
         def __getitem__(self, index):
             return {'value': torch.tensor(self.values[index])}
 
-    monkeypatch.setattr(dataset_module, 'LingBotTeacherCacheDataset',
-                        FakeCache)
+    monkeypatch.setattr(dataset_module, 'TeacherCacheDataset', FakeCache)
     manifest = tmp_path / 'manifest.json'
     manifest.write_text(json.dumps({}), encoding='utf-8')
     datasets = [
@@ -359,7 +358,7 @@ def test_replay_dataset_matches_distributed_sampler_order(
 
 def test_replay_dataset_implements_external_dataloader_iterator(
         tmp_path, monkeypatch):
-    import fluxvla.datasets.lingbot_teacher_cache as dataset_module
+    import fluxvla.datasets.teacher_cache as dataset_module
     from fluxvla.mcore.lingbot_vla_v2.dataset import \
         LingBotReplayIterableDataset
 
@@ -374,8 +373,7 @@ def test_replay_dataset_implements_external_dataloader_iterator(
         def __getitem__(self, index):
             return {'value': torch.tensor(index)}
 
-    monkeypatch.setattr(dataset_module, 'LingBotTeacherCacheDataset',
-                        FakeCache)
+    monkeypatch.setattr(dataset_module, 'TeacherCacheDataset', FakeCache)
     dataset = LingBotReplayIterableDataset(
         str(tmp_path / 'manifest.json'),
         dp_rank=0,
@@ -390,7 +388,7 @@ def test_replay_dataset_implements_external_dataloader_iterator(
 
 def test_replay_dataset_preserves_official_step_rank_order(
         tmp_path, monkeypatch):
-    import fluxvla.datasets.lingbot_teacher_cache as dataset_module
+    import fluxvla.datasets.teacher_cache as dataset_module
     from fluxvla.mcore.lingbot_vla_v2.dataset import \
         LingBotReplayIterableDataset
 
@@ -407,8 +405,7 @@ def test_replay_dataset_preserves_official_step_rank_order(
         def __getitem__(self, index):
             return {'value': torch.tensor(self.values[index])}
 
-    monkeypatch.setattr(dataset_module, 'LingBotTeacherCacheDataset',
-                        FakeCache)
+    monkeypatch.setattr(dataset_module, 'TeacherCacheDataset', FakeCache)
     datasets = [
         LingBotReplayIterableDataset(
             str(tmp_path / 'manifest.json'),

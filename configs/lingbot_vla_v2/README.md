@@ -75,16 +75,26 @@ augmentations or worker-state checkpointing need separate certification.
 
 ## One online Parquet entry point
 
-Native and MCore both use `LingBotParquetDataset`. The former
-`LingBotOnlineDataset` implementation has been removed without an alias or
-re-export. Online is a loading mode, not an alternative storage format.
+Native and MCore both use the shared `ParquetDataset` reader plus the LingBot
+input transforms. The former `LingBotOnlineDataset` and the thin
+`LingBotParquetDataset` wrapper have been removed without aliases or
+re-exports. Online is a loading mode, not an alternative storage format.
 
-The dataset composes the existing v2 `ParquetDataset` or v3
-`ParquetDatasetV3` metadata reader and the shared
-`fluxvla.transforms.lingbot_online.LingBotSampleTransform`. Both versions use
-the same base action-window assembler with action key `action`, window start
-0, explicit row identity, preserved task text and terminal padding masks.
-Existing unrelated datasets retain their default task resampling behavior.
+The pipeline is config-level composition:
+
+- `ParquetDataset` (v2) or `ParquetDatasetV3` (v3) supplies the action-window
+  assembly with action key `action`, window start 0, explicit row identity,
+  preserved task text and terminal padding masks. Configure
+  `frame_window_size=2` with `frame_sample_stride=horizon-1` so the current
+  and clamped future frame timestamps are exposed as `frame_timestamps`.
+- `fluxvla.transforms.lingbot_online.LingBotParquetInputs` turns one reader row
+  into a LingBot raw sample and materializes the camera frames.
+- `fluxvla.transforms.lingbot_online.LingBotSampleTransform` packs the fixed
+  55D state/action space, the Qwen3-VL image patches and tokens, and the
+  optional index-keyed flow targets (`flow_rng_seed=42`).
+
+Both reader versions use the same base action-window assembler. Existing
+unrelated datasets retain their default task resampling behavior.
 
 Embedded Parquet RGB images and external video RGB features are supported.
 For v3 shared videos, file coordinates and each camera's `from_timestamp`

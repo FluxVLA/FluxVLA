@@ -23,6 +23,12 @@ IMAGE_KEYS = (
     'observation.images.cam_right_wrist',
 )
 
+# The dataset accepts both the canonical format and the legacy LingBot one, so
+# existing manifests keep working while new writers emit the canonical value.
+CACHE_FORMAT = 'fluxvla.teacher_cache.v1'
+LEGACY_CACHE_FORMATS = ('fluxvla.lingbot_teacher_cache.v1', )
+SUPPORTED_CACHE_FORMATS = (CACHE_FORMAT, ) + LEGACY_CACHE_FORMATS
+
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -190,13 +196,11 @@ def main() -> None:
         if args.manifest.exists():
             manifest = json.loads(args.manifest.read_text(encoding='utf-8'))
         else:
-            manifest = {
-                'format': 'fluxvla.lingbot_teacher_cache.v1',
-                'entries': []
-            }
-        if manifest.get('format') != 'fluxvla.lingbot_teacher_cache.v1':
+            manifest = {'format': CACHE_FORMAT, 'entries': []}
+        if manifest.get('format') not in SUPPORTED_CACHE_FORMATS:
             raise ValueError(
                 f'Unsupported cache manifest format in {args.manifest}')
+        manifest['format'] = CACHE_FORMAT
         relative_path = os.path.relpath(args.output.resolve(),
                                         args.manifest.parent.resolve())
         entry = {

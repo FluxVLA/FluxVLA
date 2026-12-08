@@ -1,6 +1,6 @@
-"""Shared LingBot raw-sample to model-input transform.
+"""Shared LingBot Parquet input and raw-sample to model-input transforms.
 
-Reading and sampling stay in the Parquet dataset/loader. This transform does
+Reading and sampling stay in the Parquet dataset/loader. These transforms do
 not import the reference LingBot package or a LeRobot runtime reader.
 """
 
@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import torch
+from torchvision.transforms.functional import pil_to_tensor
+from torchvision.transforms.v2 import Resize
 
+from fluxvla.datasets.utils.video_decode import (build_lerobot_video_path,
+                                                 decode_video_frames)
 from fluxvla.engines import TRANSFORMS
 
 ROBOTWIN_CAMERA_KEYS = (
@@ -20,6 +24,8 @@ ROBOTWIN_CAMERA_KEYS = (
 )
 _ARM_INDICES = (0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)
 _EFFECTOR_INDICES = (6, 13)
+_MAX_SEED = 2**63 - 1
+_INDEX_MULTIPLIER = 1_000_003
 
 
 def _as_uint8(image: torch.Tensor) -> torch.Tensor:
@@ -60,6 +66,204 @@ def _load_norm_stats(path: str | Path) -> Mapping[str, Any]:
         raise ValueError(
             f'LingBot normalization statistics are missing keys: {missing}')
     return stats
+
+
+def _sample_flow_by_index(
+    sample_indices: torch.Tensor,
+    action_shape: tuple[int, ...],
+    *,
+    seed: int,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate legacy LingBot flow targets independently for each sample.
+
+    ``action_shape`` is ``(batch, horizon, width)``. CPU generators are used
+    intentionally so the result is independent of CUDA RNG implementation and
+    distributed rank. The beta sampler matches the official legacy formula.
+    """
+    if len(action_shape) != 3:
+        raise ValueError(f'action_shape must be [B, H, D], got {action_shape}')
+    indices = torch.as_tensor(sample_indices, dtype=torch.long).reshape(-1)
+    if indices.numel() != action_shape[0]:
+        raise ValueError(
+            f'sample_indices length {indices.numel()} does not match '
+            f'batch {action_shape[0]}')
+    noises = []
+    times = []
+    for index in indices.tolist():
+        generator = torch.Generator(device='cpu')
+        generator.manual_seed(
+            (int(seed) + int(index) * _INDEX_MULTIPLIER) % _MAX_SEED)
+        noises.append(
+            torch.randn(
+                action_shape[1:], generator=generator, dtype=torch.float32))
+        gamma1 = torch.rand((), generator=generator,
+                            dtype=torch.float32).pow(1.0 / 1.5)
+        gamma2 = torch.rand((), generator=generator,
+                            dtype=torch.float32).pow(1.0 / 1.0)
+        times.append((gamma1 / (gamma1 + gamma2)) * 0.999 + 0.001)
+    noise = torch.stack(noises).to(device=device, dtype=dtype)
+    time = torch.stack(times).to(device=device, dtype=dtype)
+    return noise, time
+
+
+@TRANSFORMS.register_module()
+class LingBotParquetInputs:
+    """Turn a ``ParquetDataset`` row into a LingBot raw sample.
+
+    The base dataset supplies the action window, row identity and timestamps;
+    this transform adds the LingBot raw keys and camera stacks. Video features
+    are decoded online. Embedded RGB image features are materialized only for
+    the requested current/future rows. The future frame uses the stored
+    timestamp of the row clamped at the episode end, so the optional frame
+    window's ``frame_masks`` only flag whether that tail row is padded.
+
+    Transforms that need neighbour rows or reader metadata opt into the
+    ``bind_dataset`` hook. It receives the owning ``ParquetDataset`` so the
+    future frame can be clamped and image-backed future rows can be read
+    without a second dataset wrapper.
+    """
+
+    def __init__(
+        self,
+        *,
+        video_backend: str = 'torchcodec',
+        resize_dtype: str = 'float32',
+        action_horizon: int = 50,
+        image_size: int = 256,
+        use_future_images: bool = True,
+    ) -> None:
+        if video_backend not in ('pyav', 'torchcodec', 'video_reader'):
+            raise ValueError(
+                f'Unsupported explicit video backend: {video_backend!r}')
+        if resize_dtype not in ('uint8', 'float32'):
+            raise ValueError('resize_dtype must be uint8 or float32')
+        if action_horizon < 1 or image_size < 1:
+            raise ValueError('action_horizon and image_size must be positive')
+        self.video_backend = video_backend
+        self.resize_dtype = resize_dtype
+        self.action_horizon = int(action_horizon)
+        self.image_size = int(image_size)
+        self.use_future_images = bool(use_future_images)
+        self.resize = Resize((self.image_size, self.image_size))
+        self.reader = None
+        self._timing = None
+
+    def bind_dataset(self, dataset) -> None:
+        """Receive the owning reader for neighbour rows and metadata."""
+        self.reader = dataset
+        self._timing = None
+
+    def _episode_timing(self):
+        """Cache per-row timestamps and episode ends for clamp semantics."""
+        if self.reader is None:
+            raise RuntimeError(
+                'LingBotParquetInputs needs bind_dataset(reader) before use')
+        if self._timing is None:
+            # LeRobot rounds delta timestamps to row offsets, clamps indices at
+            # episode boundaries, then reads the stored timestamps. Do not
+            # replace this with current_ts + offset: irregular timestamps can
+            # differ.
+            episode_ends = {}
+            previous = None
+            timing = self.reader.dataset.select_columns(
+                ['episode_index', 'timestamp']).to_dict()
+            for index, episode in enumerate(timing['episode_index']):
+                episode = int(episode)
+                if episode != previous and episode in episode_ends:
+                    raise ValueError('Episode rows must be contiguous: '
+                                     f'episode={episode}')
+                previous = episode
+                episode_ends[episode] = index
+            timestamps = torch.tensor(timing['timestamp'], dtype=torch.float32)
+            self._timing = (timestamps, episode_ends)
+        return self._timing
+
+    def _future_row(self, data) -> tuple[int, float]:
+        timestamps, episode_ends = self._episode_timing()
+        index = int(data['index'])
+        episode = int(data['episode_index'])
+        if episode not in episode_ends:
+            raise ValueError(f'Unknown LingBot episode: {episode}')
+        future_index = min(index + self.action_horizon - 1,
+                           episode_ends[episode])
+        return future_index, float(timestamps[future_index])
+
+    @staticmethod
+    def _camera_storage(info: Mapping[str, Any]) -> dict[str, str]:
+        features = info.get('features', {})
+        return {
+            key: str(features.get(key, {}).get('dtype', 'video'))
+            for key in ROBOTWIN_CAMERA_KEYS
+        }
+
+    def __call__(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        info = data['info']
+        version = str(info.get('codebase_version', ''))
+        if not version.startswith(('v2.', 'v3.')):
+            raise ValueError(
+                f'Unsupported LeRobot codebase_version: {version!r}')
+        index = int(data['index'])
+        episode = int(data['episode_index'])
+        raw = dict(data)
+        raw['action'] = data['actions']
+        raw['action_is_pad'] = ~torch.as_tensor(
+            data['action_masks'], dtype=torch.bool)
+        raw['task'] = data['task_description']
+        reader = self.reader
+        if reader is None:
+            raise RuntimeError(
+                'LingBotParquetInputs needs bind_dataset(reader) before use')
+        episode_meta = reader.get_episode_metadata(
+            reader._get_dataset_index(index), episode)
+        camera_storage = self._camera_storage(info)
+        for camera, storage in camera_storage.items():
+            if storage not in ('video', 'image'):
+                raise ValueError(
+                    f'Unsupported camera storage: {camera}={storage!r}')
+        # Match the float32 stored-timestamp table used for the future row so
+        # a clamped episode tail dedupes to a single decode query.
+        timestamps = [
+            float(torch.as_tensor(data['timestamp'], dtype=torch.float32))
+        ]
+        future = None
+        if self.use_future_images:
+            future_index, future_timestamp = self._future_row(data)
+            timestamps.append(future_timestamp)
+            if 'image' in camera_storage.values():
+                future = data if future_index == index else (
+                    reader.dataset[future_index])
+        unique = sorted(set(timestamps))
+        for camera in ROBOTWIN_CAMERA_KEYS:
+            if camera_storage[camera] == 'image':
+                # HF Image features decode embedded bytes lazily into PIL;
+                # only the requested current/future rows are materialized.
+                current = pil_to_tensor(data[camera].convert('RGB'))
+                frames = [current]
+                if future is not None:
+                    frames.append(
+                        current if future is data else pil_to_tensor(
+                            future[camera].convert('RGB')))
+            else:
+                offset_key = f'videos/{camera}/from_timestamp'
+                if version.startswith(
+                        'v3.') and offset_key not in episode_meta:
+                    raise ValueError('Missing episode video offset: '
+                                     f'{offset_key}, episode={episode}')
+                path = build_lerobot_video_path(data['data_root'], info,
+                                                episode_meta, episode, camera)
+                offset = float(episode_meta.get(offset_key, 0.0))
+                decoded = decode_video_frames(
+                    path, [ts + offset for ts in unique],
+                    1e-4,
+                    backend=self.video_backend)
+                frames = [decoded[unique.index(ts)] for ts in timestamps]
+            frames = torch.stack(frames)
+            if self.resize_dtype == 'float32':
+                frames = frames.float().div(255)
+            raw[camera] = self.resize(frames)
+        return raw
 
 
 @TRANSFORMS.register_module()
@@ -247,10 +451,7 @@ class LingBotSampleTransform:
         sample['sample_index'] = torch.as_tensor(
             raw['index'], dtype=torch.long)
         if self.flow_rng_seed is not None:
-            from fluxvla.datasets.lingbot_vla_v2.flow_rng import \
-                sample_flow_by_index
-
-            noise, time = sample_flow_by_index(
+            noise, time = _sample_flow_by_index(
                 sample['sample_index'].reshape(1),
                 (1, *sample['actions'].shape),
                 seed=self.flow_rng_seed,
@@ -261,4 +462,6 @@ class LingBotSampleTransform:
         return sample
 
 
-__all__ = ['LingBotSampleTransform', 'ROBOTWIN_CAMERA_KEYS']
+__all__ = [
+    'LingBotParquetInputs', 'LingBotSampleTransform', 'ROBOTWIN_CAMERA_KEYS'
+]

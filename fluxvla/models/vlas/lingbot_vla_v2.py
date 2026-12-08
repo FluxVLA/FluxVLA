@@ -985,6 +985,19 @@ class LingBotVLAV2(nn.Module):
                 prepared[key] = value.to(dtype=torch.bfloat16)
         return prepared
 
+    def validate_training_task(self, task: str) -> None:
+        """LingBot-VLA-v2 trains the native VLA policy only."""
+        if task != 'vla':
+            raise ValueError(f'{type(self).__name__} does not support '
+                             f'training task {task!r}.')
+
+    def prepare_training_task(self, task: str) -> None:
+        """Apply configured freezing before distributed/optimizer setup."""
+        self.validate_training_task(task)
+        self._training_task = task
+        if self.freeze_vision_encoder:
+            self.freeze_backbones()
+
     def _validate_batch_contract(self, batch: Mapping[str, Any]) -> None:
         required = ('images', 'img_masks', 'lang_tokens', 'lang_masks',
                     'state', 'actions')
@@ -1179,12 +1192,16 @@ class LingBotVLAV2(nn.Module):
         self.model.load_state_dict(dict(state), strict=True)
 
     def freeze_backbones(self) -> None:
-        if self.freeze_vision_encoder and hasattr(self.model,
-                                                  'qwenvl_with_expert'):
-            vision = getattr(self.model.qwenvl_with_expert, 'qwenvl', None)
-            vision = getattr(vision, 'visual', None)
-            if vision is not None:
-                vision.requires_grad_(False)
+        """Freeze the Qwen3-VL vision tower when configured to do so."""
+        if not getattr(self, 'freeze_vision_encoder', False):
+            return
+        # The native policy nests the Qwen-VL core under ``model``; expose the
+        # same layout acceptance as the FSDP2 wrapping helpers above.
+        native_core = getattr(self.model, 'model', self.model)
+        core = getattr(native_core, 'qwenvl_with_expert', None)
+        vision = getattr(getattr(core, 'qwenvl', None), 'visual', None)
+        if vision is not None:
+            vision.requires_grad_(False)
 
     def gradient_checkpointing_enable(self) -> None:
         enable = getattr(self.model, 'gradient_checkpointing_enable', None)

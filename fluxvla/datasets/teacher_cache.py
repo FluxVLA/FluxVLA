@@ -1,11 +1,16 @@
-"""Dataset for model-ready LingBot replays with offline teacher targets."""
+"""Dataset for model-ready replays with offline teacher targets.
+
+The dataset reads manifests produced by the offline teacher-cache tooling and
+is the replay entry point for native/MCore backend alignment and trajectory
+parity tests.  Online training on the raw dataset does not need it.
+"""
 
 from __future__ import annotations
 import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -13,8 +18,12 @@ from torch.utils.data import Dataset
 
 from fluxvla.engines import DATASETS
 
-_CACHE_FORMAT = 'fluxvla.lingbot_teacher_cache.v1'
-_MODEL_KEYS = (
+__all__ = ('TeacherCacheDataset', )
+
+CACHE_FORMAT = 'fluxvla.teacher_cache.v1'
+LEGACY_CACHE_FORMATS = ('fluxvla.lingbot_teacher_cache.v1', )
+SUPPORTED_CACHE_FORMATS = (CACHE_FORMAT, ) + LEGACY_CACHE_FORMATS
+DEFAULT_MODEL_KEYS = (
     'images',
     'image_grid_thw',
     'img_masks',
@@ -30,7 +39,7 @@ _MODEL_KEYS = (
     'future_video_targets',
     'future_video_current_patch',
 )
-_BATCHED_CACHE_KEYS = (
+DEFAULT_BATCHED_KEYS = (
     'lang_tokens',
     'lang_masks',
     'state',
@@ -40,12 +49,56 @@ _BATCHED_CACHE_KEYS = (
     'future_video_targets',
     'future_video_current_patch',
 )
+_TARGET_KEYS = (
+    'depth_targets',
+    'future_depth_targets',
+    'future_video_targets',
+    'future_video_current_patch',
+)
+
+
+def _resolve_keys(keys: Sequence[str] | None, defaults: tuple[str, ...],
+                  name: str) -> tuple[str, ...]:
+    resolved = tuple(defaults if keys is None else keys)
+    if not resolved:
+        raise ValueError(f'{name} must not be empty')
+    if not all(isinstance(key, str) for key in resolved):
+        raise ValueError(f'{name} entries must be strings')
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f'{name} must not contain duplicates')
+    return resolved
 
 
 @DATASETS.register_module()
-class LingBotTeacherCacheDataset(Dataset):
-    """Read deterministic, model-ready LingBot samples from a cache
-    manifest."""
+class TeacherCacheDataset(Dataset):
+    """Read deterministic, model-ready samples from a teacher cache manifest.
+
+    Each manifest entry points at a saved sample that already contains the
+    tensors consumed by the model, the optional offline teacher targets and,
+    for replay-parity runs, the captured flow inputs.  Samples are exposed
+    with the leading batch dimension removed so the dataset can be consumed
+    directly or by the native/MCore replay providers.
+
+    Supported manifest formats are :data:`CACHE_FORMAT` and the legacy
+    :data:`LEGACY_CACHE_FORMATS` entries.
+
+    Args:
+        manifest_path: Path to the cache manifest.
+        cache_in_memory: Keep loaded samples in memory for later indices.
+        validate_targets: Validate every teacher target key present in
+            ``model_keys``: shape ``(256, 1024)``, finite and nonzero.
+        fixed_time: Flow time used when an entry has no captured flow.
+        flow_from_manifest: Load ``noise``/``time`` from each entry's
+            ``flow_path`` instead of synthesizing them.
+        require_flow: Reject manifests where any entry has no ``flow_path``.
+        replay_order: ``'manifest'`` keeps file order; ``'official_step_rank'``
+            sorts by ``official_step`` then ``official_rank``.
+        model_keys: Tensor keys read from every cached sample.  Defaults to
+            :data:`DEFAULT_MODEL_KEYS` and must include ``'actions'``.
+        batched_keys: Keys that must carry a leading singleton batch
+            dimension in uncaptured samples.  Defaults to
+            :data:`DEFAULT_BATCHED_KEYS`.
+    """
 
     def __init__(
         self,
@@ -56,27 +109,43 @@ class LingBotTeacherCacheDataset(Dataset):
         flow_from_manifest: bool = True,
         require_flow: bool = False,
         replay_order: str = 'manifest',
+        model_keys: Sequence[str] | None = None,
+        batched_keys: Sequence[str] | None = None,
     ) -> None:
+        self.model_keys = _resolve_keys(model_keys, DEFAULT_MODEL_KEYS,
+                                        'model_keys')
+        self.batched_keys = _resolve_keys(batched_keys, DEFAULT_BATCHED_KEYS,
+                                          'batched_keys')
+        if 'actions' not in self.model_keys:
+            raise ValueError(
+                "model_keys must include 'actions' to derive noise and time")
+        unknown = [
+            key for key in self.batched_keys if key not in self.model_keys
+        ]
+        if unknown:
+            raise ValueError(
+                f'batched_keys must be a subset of model_keys; got {unknown}')
+        self.target_keys = tuple(key for key in _TARGET_KEYS
+                                 if key in self.model_keys)
         if not manifest_path:
             raise ValueError(
-                'Set LINGBOT_MANIFEST or dataset.manifest_path for '
+                'Set dataset.manifest_path (or LINGBOT_MANIFEST) for '
                 'diagnostic replay')
         self.manifest_path = Path(manifest_path).expanduser().resolve()
         if not self.manifest_path.is_file():
             raise FileNotFoundError(
-                f'LingBot replay manifest not found: {self.manifest_path}')
+                f'Teacher cache manifest not found: {self.manifest_path}')
         manifest = json.loads(self.manifest_path.read_text(encoding='utf-8'))
-        if manifest.get('format') != _CACHE_FORMAT:
-            raise ValueError(f'Unsupported LingBot teacher cache format: '
+        if manifest.get('format') not in SUPPORTED_CACHE_FORMATS:
+            raise ValueError('Unsupported teacher cache format: '
                              f"{manifest.get('format')!r}")
         entries = manifest.get('entries')
         if not isinstance(entries, list) or not entries:
-            raise ValueError(
-                'LingBot teacher cache manifest must contain entries')
+            raise ValueError('Teacher cache manifest must contain entries')
         self.entries = [self._normalize_entry(entry) for entry in entries]
         cache_keys = [entry['cache_key'] for entry in self.entries]
         if len(cache_keys) != len(set(cache_keys)):
-            raise ValueError('LingBot teacher cache keys must be unique')
+            raise ValueError('Teacher cache keys must be unique')
         self.cache_in_memory = bool(cache_in_memory)
         self.validate_targets = bool(validate_targets)
         self.fixed_time = float(fixed_time)
@@ -119,7 +188,7 @@ class LingBotTeacherCacheDataset(Dataset):
                 entry,
                 dict) or not entry.get('path') or not entry.get('cache_key'):
             raise ValueError(
-                'Each LingBot cache entry requires path and cache_key')
+                'Each teacher cache entry requires path and cache_key')
         path = Path(entry['path'])
         if not path.is_absolute():
             path = self.manifest_path.parent / path
@@ -154,12 +223,12 @@ class LingBotTeacherCacheDataset(Dataset):
                     f"Cached sample {entry['path']} has no native "
                     f'teacher targets')
 
-        missing = [key for key in _MODEL_KEYS if key not in sample]
+        missing = [key for key in self.model_keys if key not in sample]
         if missing:
             raise KeyError(
                 f"Cached sample {entry['path']} is missing keys: {missing}")
-        output = {key: torch.as_tensor(sample[key]) for key in _MODEL_KEYS}
-        batched_keys = _MODEL_KEYS if captured_batch else _BATCHED_CACHE_KEYS
+        output = {key: torch.as_tensor(sample[key]) for key in self.model_keys}
+        batched_keys = self.model_keys if captured_batch else self.batched_keys
         for key in batched_keys:
             if output[key].shape[0] != 1:
                 raise ValueError(
@@ -168,15 +237,10 @@ class LingBotTeacherCacheDataset(Dataset):
             output[key] = output[key].squeeze(0)
         if not captured_batch:
             for key in ('depth_targets', 'future_depth_targets'):
-                if output[key].shape[-2] == 252:
+                if key in output and output[key].shape[-2] == 252:
                     output[key] = F.pad(output[key], (0, 0, 0, 4))
         if self.validate_targets:
-            for key in (
-                    'depth_targets',
-                    'future_depth_targets',
-                    'future_video_targets',
-                    'future_video_current_patch',
-            ):
+            for key in self.target_keys:
                 target = output[key]
                 if target.shape != (256, 1024):
                     raise ValueError(

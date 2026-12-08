@@ -265,10 +265,9 @@ def _build_manifest_batches(
     distributed_replay: bool = False,
     replay_order: str = 'manifest',
 ) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, Any]]]:
-    from fluxvla.datasets.lingbot_teacher_cache import \
-        LingBotTeacherCacheDataset
+    from fluxvla.datasets.teacher_cache import TeacherCacheDataset
 
-    dataset = LingBotTeacherCacheDataset(
+    dataset = TeacherCacheDataset(
         str(path),
         cache_in_memory=True,
         validate_targets=True,

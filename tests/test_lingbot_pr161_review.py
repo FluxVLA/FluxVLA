@@ -40,6 +40,57 @@ _FakeProcessor, _FakeRawDataset, norm_stats = (_helpers._FakeProcessor,
 _TransformedDataset = _helpers._TransformedDataset
 
 
+def _lingbot_dataset_cfg(root,
+                         *,
+                         norm_stats_path,
+                         tokenizer_path,
+                         reader='ParquetDataset',
+                         video_backend='torchcodec',
+                         resize_dtype='float32',
+                         action_horizon=50,
+                         image_size=256,
+                         tokenizer_max_length=72,
+                         use_future_images=True,
+                         return_teacher_images=False,
+                         model_dtype=torch.float32,
+                         processor=None,
+                         flow_rng_seed=None):
+    """Config-level composition matching the production LingBot recipe."""
+    import fluxvla.datasets.parquet_dataset  # noqa: F401
+    import fluxvla.datasets.parquet_dataset_v3  # noqa: F401
+    import fluxvla.transforms.lingbot_online  # noqa: F401
+
+    return dict(
+        type=reader,
+        data_root_path=str(root),
+        action_key='action',
+        action_window_size=action_horizon,
+        window_start_idx=0,
+        frame_window_size=2,
+        frame_sample_stride=action_horizon - 1,
+        expose_index=True,
+        task_filter_policy='preserve',
+        transforms=[
+            dict(
+                type='LingBotParquetInputs',
+                video_backend=video_backend,
+                resize_dtype=resize_dtype,
+                action_horizon=action_horizon,
+                image_size=image_size,
+                use_future_images=use_future_images),
+            dict(
+                type='LingBotSampleTransform',
+                norm_stats_path=str(norm_stats_path),
+                tokenizer_path=tokenizer_path,
+                action_horizon=action_horizon,
+                tokenizer_max_length=tokenizer_max_length,
+                processor=processor,
+                return_teacher_images=return_teacher_images,
+                model_dtype=model_dtype,
+                flow_rng_seed=flow_rng_seed),
+        ])
+
+
 def test_portable_config_paths_from_other_cwd(monkeypatch, tmp_path):
     inputs = tmp_path / 'read only inputs with spaces'
     inputs.mkdir()
@@ -58,10 +109,12 @@ def test_portable_config_paths_from_other_cwd(monkeypatch, tmp_path):
     assert replay.runner.metric.run_dir == str(tmp_path / 'separate output')
     assert replay.train_dataloader.per_device_num_workers == 0
     assert online.train_dataloader.per_device_num_workers == 2
-    assert online.train_dataloader.dataset.data_path == str(inputs /
-                                                            'DATA_PATH')
+    assert online.train_dataloader.dataset.data_root_path == str(inputs /
+                                                                 'DATA_PATH')
     assert online.model.native_config_path == str(inputs / 'NATIVE_CONFIG')
-    assert Path(online.train_dataloader.dataset.norm_stats_path).is_file()
+    sample_cfg = online.train_dataloader.dataset.transforms[1]
+    assert sample_cfg.type == 'LingBotSampleTransform'
+    assert Path(sample_cfg.norm_stats_path).is_file()
     for path in CONFIGS.glob('*.py'):
         assert '/ceph/' not in path.read_text()
 
@@ -77,14 +130,13 @@ def test_relocated_norm_stats_are_byte_identical():
 
 
 def test_missing_external_inputs_fail_explicitly(tmp_path):
-    from fluxvla.datasets.lingbot_teacher_cache import \
-        LingBotTeacherCacheDataset
+    from fluxvla.datasets.teacher_cache import TeacherCacheDataset
     from fluxvla.models.vlas.lingbot_vla_v2 import LingBotVLAV2
 
     with pytest.raises(ValueError, match='LINGBOT_MANIFEST'):
-        LingBotTeacherCacheDataset('')
-    with pytest.raises(FileNotFoundError, match='manifest not found'):
-        LingBotTeacherCacheDataset(str(tmp_path / 'missing.json'))
+        TeacherCacheDataset('')
+    with pytest.raises(FileNotFoundError, match='(?i)manifest not found'):
+        TeacherCacheDataset(str(tmp_path / 'missing.json'))
     with pytest.raises(ValueError, match='LINGBOT_NATIVE_CONFIG'):
         LingBotVLAV2(native_config_path='')
     with pytest.raises(ValueError, match='LINGBOT_CHECKPOINT'):
@@ -92,6 +144,7 @@ def test_missing_external_inputs_fail_explicitly(tmp_path):
 
 
 def test_shared_transform_is_registered_and_exact(norm_stats):
+    import fluxvla.transforms.lingbot_vla_v2  # noqa: F401
     from fluxvla.engines import TRANSFORMS
     from fluxvla.transforms.lingbot_online import LingBotSampleTransform
 
@@ -228,35 +281,51 @@ def test_mcore_matches_native_worker_random_streams():
             assert torch.equal(expected[key], actual[key]), key
 
 
-def test_unknown_parquet_version_is_explicitly_rejected(tmp_path):
-    from fluxvla.datasets.lingbot_vla_v2 import LingBotParquetDataset
+def test_unknown_parquet_version_is_explicitly_rejected():
+    from fluxvla.transforms.lingbot_online import LingBotParquetInputs
 
-    (tmp_path / 'meta').mkdir()
-    (tmp_path / 'meta/info.json').write_text(
-        json.dumps({'codebase_version': 'v4.0'}))
+    transform = LingBotParquetInputs(
+        video_backend='pyav',
+        resize_dtype='float32',
+        action_horizon=2,
+        image_size=2)
     with pytest.raises(ValueError, match='Unsupported LeRobot'):
-        LingBotParquetDataset(
-            str(tmp_path), 'unused', 'unused', video_backend='pyav')
+        transform({'info': {'codebase_version': 'v4.0'}})
 
 
 def test_only_one_production_lingbot_dataset_entrypoint():
-    from fluxvla.datasets.lingbot_vla_v2 import LingBotParquetDataset
-    from fluxvla.engines import DATASETS
+    import fluxvla.datasets.parquet_dataset  # noqa: F401
+    from fluxvla.engines import DATASETS, TRANSFORMS
+    from fluxvla.transforms.lingbot_online import (LingBotParquetInputs,
+                                                   LingBotSampleTransform)
 
-    assert DATASETS.get('LingBotParquetDataset') is LingBotParquetDataset
+    assert DATASETS.get('LingBotParquetDataset') is None
     assert DATASETS.get('LingBotOnlineDataset') is None
+    assert DATASETS.get('ParquetDataset') is not None
+    assert TRANSFORMS.get('LingBotParquetInputs') is LingBotParquetInputs
+    assert TRANSFORMS.get('LingBotSampleTransform') is LingBotSampleTransform
     assert not (ROOT /
                 'fluxvla/datasets/lingbot_vla_v2/online_dataset.py').exists()
+    assert not (ROOT /
+                'fluxvla/datasets/lingbot_vla_v2/parquet_dataset.py').exists()
+    assert not (ROOT / 'fluxvla/datasets/lingbot_vla_v2/flow_rng.py').exists()
     online = Config.fromfile(
         str(CONFIGS / 'lingbot_vla_v2_online_flow_only_100.py'))
-    assert online.train_dataloader.dataset.type == 'LingBotParquetDataset'
+    dataset = online.train_dataloader.dataset
+    assert dataset.type == 'ParquetDataset'
+    assert [transform.type for transform in dataset.transforms
+            ] == ['LingBotParquetInputs', 'LingBotSampleTransform']
 
 
 def test_mcore_online_builder_uses_same_dataset_and_decode_contract(
         monkeypatch):
-    import fluxvla.datasets.lingbot_vla_v2 as datasets
-    import fluxvla.mcore.lingbot_vla_v2.dataset as mcore_data
+    import fluxvla.datasets.parquet_dataset as parquet_module
 
+    # Load the data provider module without importing the MCore recipe
+    # package; Megatron is not installed for this CPU wiring check.
+    mcore_data = _load_test_helpers(
+        'lingbot_mcore_online_dataset',
+        ROOT / 'fluxvla/mcore/lingbot_vla_v2/dataset.py')
     # No initialized process group or CUDA required to check provider wiring.
     parallel_state = SimpleNamespace(
         get_data_parallel_rank=lambda: 1,
@@ -265,11 +334,25 @@ def test_mcore_online_builder_uses_same_dataset_and_decode_contract(
                         SimpleNamespace(parallel_state=parallel_state))
     captured = {}
 
-    def build_dataset(**kwargs):
+    def build_dataset(*args, **kwargs):
         captured.update(kwargs)
         return _RandomDataset()
 
-    monkeypatch.setattr(datasets, 'LingBotParquetDataset', build_dataset)
+    def build_from_cfg(cfg, *args, **kwargs):
+        captured.update(dict(cfg))
+        return _RandomDataset()
+
+    # Cover direct construction and registry construction of the reader.
+    monkeypatch.setattr(parquet_module, 'ParquetDataset', build_dataset)
+    monkeypatch.setattr(
+        'fluxvla.datasets.ParquetDataset', build_dataset, raising=False)
+    # The dummy online path has no meta/info.json; pin the reader version.
+    monkeypatch.setattr('fluxvla.datasets.lingbot_vla_v2.parquet_reader_type',
+                        lambda _path: 'ParquetDataset')
+    monkeypatch.setattr('fluxvla.engines.build_dataset_from_cfg',
+                        build_from_cfg)
+    monkeypatch.setattr('fluxvla.engines.utils.builder.build_dataset_from_cfg',
+                        build_from_cfg)
     args = SimpleNamespace(
         micro_batch_size=2,
         global_batch_size=4,
@@ -279,9 +362,20 @@ def test_mcore_online_builder_uses_same_dataset_and_decode_contract(
         lingbot_video_backend='pyav',
         lingbot_resize_dtype='uint8')
     train, valid, test = mcore_data.build_lingbot_datasets(args)
-    assert captured['data_path'] == 'online-data'
-    assert captured['video_backend'] == 'pyav'
-    assert captured['resize_dtype'] == 'uint8'
+    cfg = dict(captured['datasets']) if 'datasets' in captured else captured
+    assert cfg.pop('type',
+                   'ParquetDataset') in ('ParquetDataset', 'ParquetDatasetV3')
+    assert cfg['data_root_path'] == 'online-data'
+    transforms = {item['type']: item for item in cfg['transforms']}
+    inputs = transforms['LingBotParquetInputs']
+    sample = transforms['LingBotSampleTransform']
+    assert inputs['video_backend'] == 'pyav'
+    assert inputs['resize_dtype'] == 'uint8'
+    assert inputs['action_horizon'] == 50
+    assert inputs['image_size'] == 256
+    assert inputs['use_future_images'] is True
+    assert sample['norm_stats_path'] == 'stats'
+    assert sample['tokenizer_path'] == 'tokenizer'
     assert train.dataset is valid.dataset
     assert train.dp_rank == 1 and train.dp_size == 2
     assert test is None
@@ -298,9 +392,9 @@ def test_parquet_adapter_matches_online_contract_at_episode_boundaries(
     version,
     task,
 ):
+    import fluxvla.transforms.lingbot_online as lingbot_online
     from datasets import Dataset as HFDataset
-    from fluxvla.datasets.lingbot_vla_v2 import (LingBotParquetDataset,
-                                                 parquet_dataset)
+    from fluxvla.engines import build_dataset_from_cfg
     from fluxvla.transforms.lingbot_online import ROBOTWIN_CAMERA_KEYS
 
     root = tmp_path / 'data with spaces'
@@ -365,7 +459,7 @@ def test_parquet_adapter_matches_online_contract_at_episode_boundaries(
         match = re.search(r'episode_(\d+)', path)
         episode = int(match.group(1)) if match else 0
         if version.startswith('v3'):
-            assert 'chunk-001/file-002.mp4' in path
+            assert 'chunk-001/file-002.mp4' in path.replace('\\', '/')
         camera = next(i for i, key in enumerate(ROBOTWIN_CAMERA_KEYS)
                       if key in path)
         return torch.stack([
@@ -374,7 +468,7 @@ def test_parquet_adapter_matches_online_contract_at_episode_boundaries(
                        dtype=torch.uint8) for ts in timestamps
         ])
 
-    monkeypatch.setattr(parquet_dataset, 'decode_video_frames', decode)
+    monkeypatch.setattr(lingbot_online, 'decode_video_frames', decode)
 
     class ReferenceRaw(Dataset):
 
@@ -424,8 +518,36 @@ def test_parquet_adapter_matches_online_contract_at_episode_boundaries(
         model_dtype=torch.float32,
         flow_rng_seed=42)
     online = _TransformedDataset(ReferenceRaw(), **settings)
-    parquet = LingBotParquetDataset(
-        str(root), video_backend='pyav', image_size=2, **settings)
+    reader = ('ParquetDatasetV3'
+              if version.startswith('v3') else 'ParquetDataset')
+    parquet = build_dataset_from_cfg(
+        _lingbot_dataset_cfg(
+            root,
+            reader=reader,
+            video_backend='pyav',
+            resize_dtype='float32',
+            image_size=2,
+            **settings))
+    inputs_transform = parquet.transforms[0]
+    assert inputs_transform.reader is parquet
+    # The removed wrapper clamped the future frame at the episode end and
+    # exposed a zero frame mask for the padded tail. ParquetDataset repeats
+    # the last valid row timestamp instead, so the input transform must clamp.
+    saved_transforms = parquet.transforms
+    parquet.transforms = [inputs_transform]
+    try:
+        for index in range(6):
+            end = index // 3 * 3 + 2
+            raw = parquet[index]
+            future_index, future_timestamp = inputs_transform._future_row(raw)
+            assert future_index == min(index + horizon - 1, end)
+            assert future_timestamp == pytest.approx(
+                rows[future_index]['timestamp'], abs=1e-6)
+            assert len(raw['frame_timestamps']) == 2
+            assert int(
+                raw['frame_masks'][-1]) == int(index + horizon - 1 <= end)
+    finally:
+        parquet.transforms = saved_transforms
     for index in range(6):
         decode_calls.clear()
         expected, actual = online[index], parquet[index]
@@ -435,7 +557,9 @@ def test_parquet_adapter_matches_online_contract_at_episode_boundaries(
         assert int(actual['sample_index']) == index
         for expected_call, actual_call in zip(
                 decode_calls[:3], decode_calls[3:], strict=True):
-            assert actual_call[0] == expected_call[0]
+            expected_path = expected_call[0].replace('\\', '/')
+            actual_path = actual_call[0].replace('\\', '/')
+            assert actual_path == expected_path
             np.testing.assert_allclose(
                 actual_call[1], expected_call[1], rtol=0, atol=1e-7)
 
@@ -463,7 +587,7 @@ def test_v3_real_media_decode_and_tail_padding(tmp_path, norm_stats, storage,
 
     from datasets import Dataset as HFDataset
     from datasets import Image as HFImage
-    from fluxvla.datasets.lingbot_vla_v2 import LingBotParquetDataset
+    from fluxvla.engines import build_dataset_from_cfg
     from fluxvla.transforms.lingbot_online import ROBOTWIN_CAMERA_KEYS
 
     root = tmp_path / 'real media'
@@ -540,19 +664,22 @@ def test_v3_real_media_decode_and_tail_padding(tmp_path, norm_stats, storage,
         str(root / 'meta/episodes/chunk-000/file-000.parquet'))
     # A leftover legacy file must not shadow the canonical v3 metadata.
     (root / 'meta/episodes.jsonl').write_text('{}\n')
-    actual = LingBotParquetDataset(
-        str(root),
-        str(norm_stats),
-        'unused',
-        action_horizon=5,
-        image_size=2,
-        tokenizer_max_length=6,
-        processor=_FakeProcessor(),
-        resize_dtype=resize_dtype,
-        use_future_images=use_future,
-        return_teacher_images=True)
+    actual = build_dataset_from_cfg(
+        _lingbot_dataset_cfg(
+            root,
+            norm_stats_path=str(norm_stats),
+            tokenizer_path='unused',
+            reader='ParquetDatasetV3',
+            action_horizon=5,
+            image_size=2,
+            tokenizer_max_length=6,
+            processor=_FakeProcessor(),
+            resize_dtype=resize_dtype,
+            use_future_images=use_future,
+            return_teacher_images=True))
     from torchvision.transforms.v2 import Resize
 
+    sample_transform = actual.transforms[1]
     for i in range(6):
         end = i // 3 * 3 + 2
         raw = {
@@ -574,20 +701,24 @@ def test_v3_real_media_decode_and_tail_padding(tmp_path, norm_stats, storage,
             if resize_dtype == 'float32':
                 frames = frames.float() / 255
             raw[camera] = Resize((2, 2))(frames)
-        expected = actual.transform(raw)
+        expected = sample_transform(raw)
         sample = actual[i]
         for key in expected:
             assert torch.equal(sample[key], expected[key]), (storage, i, key)
-    with pytest.raises(IndexError):
-        actual[len(actual)]
+    # ParquetDataset resolves out-of-range indices modulo its length so a
+    # repeating wrapper can reuse the stream; the removed LingBot wrapper
+    # raised IndexError. The composition keeps the documented row-0 repeat.
+    repeated = actual[len(actual)]
+    for key in repeated:
+        assert torch.equal(repeated[key], actual[0][key]), key
     if storage == 'video':
-        metadata = actual.reader.get_episode_metadata(0, 0)
+        metadata = actual.get_episode_metadata(0, 0)
         del metadata[f'videos/{ROBOTWIN_CAMERA_KEYS[0]}/from_timestamp']
         with pytest.raises(ValueError, match='Missing episode video offset'):
             actual[0]
     else:
         assert not set(ROBOTWIN_CAMERA_KEYS) & set(
-            actual.reader._window_rows().column_names)
+            actual._window_rows().column_names)
 
 
 @pytest.mark.parametrize('mode', ['online', 'replay'])

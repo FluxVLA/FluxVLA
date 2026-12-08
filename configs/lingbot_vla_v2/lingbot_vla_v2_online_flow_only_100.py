@@ -8,6 +8,10 @@ migrated into FluxVLA.
 _base_ = ['./lingbot_vla_v2_robotwin_dense_finetune.py']
 import os  # noqa: E402
 
+from fluxvla.datasets.lingbot_vla_v2 import parquet_reader_type  # noqa: E402
+
+_LINGBOT_DATA_PATH = os.getenv('LINGBOT_DATA_PATH', '')
+
 model = dict(
     action_fp32=False,
     attention_implementation='eager',
@@ -22,22 +26,42 @@ train_dataloader = dict(
     # Tune with real video/processor workloads; zero remains the parity
     # default.
     per_device_num_workers=int(os.getenv('LINGBOT_NUM_WORKERS', '0')),
+    # Config-level composition: the shared Parquet reader builds the action
+    # and frame windows, then LingBot inputs and sampling run as transforms.
     dataset=dict(
         _delete_=True,
-        type='LingBotParquetDataset',
-        video_backend=os.getenv('LINGBOT_VIDEO_BACKEND', 'torchcodec'),
-        resize_dtype=os.getenv('LINGBOT_RESIZE_DTYPE', 'float32'),
-        data_path=os.getenv('LINGBOT_DATA_PATH', ''),
-        norm_stats_path=os.getenv(
-            'LINGBOT_NORM_STATS',
-            '{{fileDirname}}/assets/robotwin_norm_stats.json'),
-        tokenizer_path=os.getenv('LINGBOT_TOKENIZER_PATH', ''),
-        action_horizon=50,
-        image_size=256,
-        tokenizer_max_length=72,
-        use_future_images=True,
-        return_teacher_images=False,
-        flow_rng_seed=42,
+        type=parquet_reader_type(_LINGBOT_DATA_PATH),
+        data_root_path=_LINGBOT_DATA_PATH,
+        action_key='action',
+        action_window_size=50,
+        window_start_idx=0,
+        frame_window_size=2,
+        frame_sample_stride=49,
+        expose_index=True,
+        task_filter_policy='preserve',
+        # Keep worker seeding identical across Native and MCore by seeding from
+        # the logical data-parallel rank.
+        seed_workers_by_dp_rank=True,
+        transforms=[
+            dict(
+                type='LingBotParquetInputs',
+                video_backend=os.getenv('LINGBOT_VIDEO_BACKEND', 'torchcodec'),
+                resize_dtype=os.getenv('LINGBOT_RESIZE_DTYPE', 'float32'),
+                action_horizon=50,
+                image_size=256,
+                use_future_images=True),
+            dict(
+                type='LingBotSampleTransform',
+                norm_stats_path=os.getenv(
+                    'LINGBOT_NORM_STATS',
+                    '{{fileDirname}}/assets/robotwin_norm_stats.json'),
+                tokenizer_path=os.getenv('LINGBOT_TOKENIZER_PATH', ''),
+                action_horizon=50,
+                tokenizer_max_length=72,
+                return_teacher_images=False,
+                model_dtype='bfloat16',
+                flow_rng_seed=42),
+        ],
     ),
 )
 

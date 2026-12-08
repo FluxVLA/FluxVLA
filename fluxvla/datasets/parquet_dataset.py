@@ -71,7 +71,8 @@ class ParquetDataset(Dataset):
                  instruction_source: str = 'task',
                  subtask_prefix: str = 'dense',
                  cache_dir: Optional[str] = None,
-                 task_filter_policy: str = 'resample') -> None:
+                 task_filter_policy: str = 'resample',
+                 seed_workers_by_dp_rank: bool = False) -> None:
         """Initialize the Parquet dataset.
 
         Args:
@@ -136,6 +137,10 @@ class ParquetDataset(Dataset):
                 filtering. ``preserve`` retains row identity and action timing
                 even for task strings named empty/static; used by opt-in
                 official-data adapters, not other model defaults.
+            seed_workers_by_dp_rank (bool): Seed DataLoader workers and the
+                loader generator from the logical data-parallel rank so a
+                dataset keeps one sample trajectory across Native and MCore.
+                Defaults to False (the runner's default worker seeding).
             instruction_source (str): ``'task'`` preserves whole-task training.
                 ``'subtask'`` conditions on the CURRENT annotated segment and
                 clips action/video windows at its exclusive end. Padding has
@@ -178,6 +183,8 @@ class ParquetDataset(Dataset):
         # Opt-in official-data parity: task text must not silently change
         # row identity. Existing model configs retain their resampling policy.
         self.task_filter_policy = task_filter_policy
+        # Opt-in data-parallel worker seeding used by parity-checked adapters.
+        self.seed_workers_by_dp_rank = bool(seed_workers_by_dp_rank)
         self.instruction_source = instruction_source
         self.subtask_prefix = subtask_prefix
         self.action_dtype = (None if action_dtype is None else
@@ -254,6 +261,12 @@ class ParquetDataset(Dataset):
         self.supervise_terminal_padding = supervise_terminal_padding
         for transform in transforms:
             self.transforms.append(build_transform_from_cfg(transform))
+        # Transforms that need neighbour rows or reader metadata can opt in
+        # by defining ``bind_dataset(dataset)``.
+        for transform in self.transforms:
+            bind_dataset = getattr(transform, 'bind_dataset', None)
+            if bind_dataset is not None:
+                bind_dataset(self)
 
     @staticmethod
     def _load_info(meta_root: Path) -> Dict:
@@ -469,7 +482,7 @@ class ParquetDataset(Dataset):
         """Assemble an action window using the configured source dtype."""
         return np.array(actions, dtype=self.action_dtype)
 
-    def __getitem__(self, index, dataset_statistics):
+    def __getitem__(self, index, dataset_statistics=None):
         if getattr(self, 'instruction_source', 'task') == 'subtask':
             return self._getitem_subtask(index, dataset_statistics)
         index = self._resolve_index(index)
@@ -550,7 +563,7 @@ class ParquetDataset(Dataset):
             self._resolve_task_description(dataset_idx, data),
             dataset_statistics)
 
-    def _getitem_subtask(self, index, dataset_statistics):
+    def _getitem_subtask(self, index, dataset_statistics=None):
         """Sample a current segment, independent of metadata file format."""
         index = self._resolve_index(index)
         data = self.dataset[index]
@@ -621,11 +634,18 @@ class ParquetDataset(Dataset):
                                       action_masks, segment.name,
                                       dataset_statistics)
 
-    def _transform_sample(self, data, index, dataset_idx, actions,
-                          action_masks, task_description, dataset_statistics):
+    def _transform_sample(self,
+                          data,
+                          index,
+                          dataset_idx,
+                          actions,
+                          action_masks,
+                          task_description,
+                          dataset_statistics=None):
         """Finalize both instruction modes before prompt/token transforms."""
         data['info'] = self.info[dataset_idx]
-        data['stats'] = dataset_statistics[self.statistic_name]
+        data['stats'] = ({} if dataset_statistics is None else
+                         dataset_statistics[self.statistic_name])
         data['actions'] = self._stack_actions(actions)
         data['action_masks'] = np.array(action_masks, dtype=np.float32)
         if self.expose_index:

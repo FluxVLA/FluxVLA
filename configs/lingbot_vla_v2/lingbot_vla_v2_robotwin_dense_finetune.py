@@ -19,7 +19,7 @@ train_dataloader = dict(
     # This is not a production online-training recommendation.
     per_device_num_workers=0,
     dataset=dict(
-        type='LingBotTeacherCacheDataset',
+        type='TeacherCacheDataset',
         manifest_path=os.getenv('LINGBOT_MANIFEST', ''),
         cache_in_memory=True,
         validate_targets=True,

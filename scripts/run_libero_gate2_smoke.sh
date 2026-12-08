@@ -75,5 +75,4 @@ echo "[RUN] checkpoint=${CKPT}"
 echo "[RUN] output=${OUTPUT_DIR}"
 echo "[RUN] gpu=${GPU_ID}, free=${FREE_MEMORY_MB} MiB, util=${GPU_UTILIZATION}%"
 
-bash scripts/eval_libero_manager.sh "${CONFIG}" "${CKPT}" \
-    --cfg-options eval.save_action_traces=True
+bash scripts/eval_libero_manager.sh "${CONFIG}" "${CKPT}"

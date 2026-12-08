@@ -8,6 +8,8 @@ from pathlib import Path
 
 import torch
 
+CACHE_FORMAT = 'fluxvla.teacher_cache.v1'
+
 _UNBATCHED_CACHE_KEYS = (
     'images',
     'image_grid_thw',
@@ -68,10 +70,7 @@ def main() -> None:
                 'native_step': step,
             }
 
-    manifest = {
-        'format': 'fluxvla.lingbot_teacher_cache.v1',
-        'entries': entries
-    }
+    manifest = {'format': CACHE_FORMAT, 'entries': entries}
     path = args.output_dir / 'manifest.json'
     path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     print(path)

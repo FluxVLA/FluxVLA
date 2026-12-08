@@ -314,3 +314,58 @@ def test_activation_trace_can_target_a_later_training_step():
     assert 'FLUXVLA_LINGBOT_ACTIVATION_GRAD_TRACE' in source
     assert 'register_multi_grad_hook' in source
     assert '_activation_grads.pt' in source
+
+
+def _make_lingbot_training_stub(freeze_vision_encoder):
+    """Build the native-policy skeleton exercised by the train runner."""
+    from fluxvla.models.vlas.lingbot_vla_v2 import LingBotVLAV2
+
+    adapter = LingBotVLAV2.__new__(LingBotVLAV2)
+    torch.nn.Module.__init__(adapter)
+    adapter.freeze_vision_encoder = freeze_vision_encoder
+    adapter.model = torch.nn.Module()
+    adapter.model.model = torch.nn.Module()
+    adapter.model.model.qwenvl_with_expert = torch.nn.Module()
+    qwen = torch.nn.Module()
+    qwen.visual = torch.nn.Module()
+    qwen.visual.patch = torch.nn.Linear(2, 2)
+    adapter.model.model.qwenvl_with_expert.qwenvl = qwen
+    adapter.model.expert = torch.nn.Linear(2, 2)
+    return adapter, qwen.visual
+
+
+def test_lingbot_validate_training_task_accepts_vla():
+    adapter, _ = _make_lingbot_training_stub(freeze_vision_encoder=False)
+
+    adapter.validate_training_task('vla')
+
+
+@pytest.mark.parametrize('task', ['vlm', 'mixed', 'unknown'])
+def test_lingbot_validate_training_task_rejects_non_vla(task):
+    adapter, _ = _make_lingbot_training_stub(freeze_vision_encoder=False)
+
+    with pytest.raises(ValueError, match='does not support training task'):
+        adapter.validate_training_task(task)
+
+
+@pytest.mark.parametrize('freeze_vision_encoder', [True, False])
+def test_lingbot_prepare_training_task_applies_configured_vision_freeze(
+        freeze_vision_encoder):
+    adapter, vision = _make_lingbot_training_stub(freeze_vision_encoder)
+
+    adapter.prepare_training_task('vla')
+
+    assert adapter._training_task == 'vla'
+    expected = not freeze_vision_encoder
+    assert all(p.requires_grad is expected for p in vision.parameters())
+    assert all(p.requires_grad for p in adapter.model.expert.parameters())
+
+
+def test_lingbot_prepare_training_task_validates_before_freezing():
+    adapter, vision = _make_lingbot_training_stub(freeze_vision_encoder=True)
+
+    with pytest.raises(ValueError, match='does not support training task'):
+        adapter.prepare_training_task('vlm')
+
+    assert all(p.requires_grad for p in vision.parameters())
+    assert not hasattr(adapter, '_training_task')
