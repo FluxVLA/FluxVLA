@@ -105,12 +105,18 @@ def main(argv=None) -> int:
     section_name = server_cfg.get('dataset_section', 'eval')
     section_cfg = require_mapping(
         config_get(cfg, section_name), f'config.{section_name}')
+    checkpoint_required = bool(server_cfg.get('checkpoint_required', True))
     checkpoint = resolve_checkpoint_path(
         args.ckpt_path or server_cfg.get('ckpt_path')
-        or section_cfg.get('ckpt_path'))
+        or section_cfg.get('ckpt_path'),
+        required=checkpoint_required,
+    )
+    resolved_device = (
+        str(server_cfg['device'])
+        if 'device' in server_cfg else 'cuda:{}'.format(local_rank))
     print(
-        '[FluxVLA] rank={} starting model worker on cuda:{}'.format(
-            rank, local_rank),
+        '[FluxVLA] rank={} starting model worker on {}'.format(
+            rank, resolved_device),
         flush=True)
     frontend_bind = args.frontend_bind
     backend_bind = args.backend_bind
@@ -119,8 +125,8 @@ def main(argv=None) -> int:
 
     launch_server_task(
         config_path=config_path,
-        ckpt_path=str(checkpoint),
-        device='cuda:{}'.format(local_rank),
+        ckpt_path=str(checkpoint) if checkpoint is not None else None,
+        device=resolved_device,
         frontend_bind=frontend_bind,
         backend_bind=backend_bind,
         backend_endpoint=backend_endpoint,

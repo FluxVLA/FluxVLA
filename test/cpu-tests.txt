@@ -15,6 +15,7 @@ test/test_models/test_projector.py
 test/test_models/test_action_heads.py
 test/test_models/test_base_vla_checkpoint.py
 test/test_models/test_minimax_vla.py
+test/test_models/test_pear_vla.py
 test/test_models/test_openai_libero_rotation.py
 test/test_models/test_tool_calling_vla.py
 test/test_models/test_pi0_time_sampling.py
@@ -39,3 +40,4 @@ test/test_datasets/test_lerobot_subtask_vlm.py
 test/test_planning
 test/test_runners/test_serving_policy.py
 test/test_runners/test_serving_runner.py
+test/test_runners/test_pear_serving_and_rl.py

@@ -65,10 +65,11 @@ class OpenAITraceWriter:
         """Externalize embedded images and return a readable request copy."""
         request = copy.deepcopy(request)
         images = []
+        raw_messages = request.get('input') or request.get('messages') or []
         image_messages = [
-            message for message in request.get('input', [])
+            message for message in raw_messages
             if isinstance(message.get('content'), list) and any(
-                item.get('type') == 'input_image'
+                item.get('type') in ('input_image', 'image_url')
                 for item in message['content'])
         ]
         for message_index, message in enumerate(image_messages):
@@ -76,14 +77,18 @@ class OpenAITraceWriter:
             frame_name = 'current' if age == 0 else f'history-{age}'
             camera_name = None
             for item in message['content']:
-                if item.get('type') == 'input_text':
+                if item.get('type') in ('input_text', 'text'):
                     match = re.fullmatch(r"camera '(.+)':",
                                          item.get('text', ''))
                     if match:
                         camera_name = match.group(1)
-                if item.get('type') != 'input_image':
+                item_type = item.get('type')
+                if item_type not in ('input_image', 'image_url'):
                     continue
-                image_url = item.get('image_url', '')
+                raw_url = item.get('image_url', '')
+                image_url = (
+                    raw_url.get('url', '')
+                    if isinstance(raw_url, dict) else str(raw_url))
                 match = re.match(r'data:image/([^;]+);base64,(.+)', image_url,
                                  re.DOTALL)
                 if not match:
@@ -94,7 +99,10 @@ class OpenAITraceWriter:
                 image_path = call_dir / (
                     f'image_{len(images):02d}_{safe_name}.{suffix}')
                 image_path.write_bytes(base64.b64decode(match.group(2)))
-                item['image_url'] = image_path.name
+                if isinstance(raw_url, dict):
+                    raw_url['url'] = image_path.name
+                else:
+                    item['image_url'] = image_path.name
                 images.append({
                     'label': f'{frame_name}/{name}',
                     'path': f'{call_dir.name}/{image_path.name}',
@@ -110,13 +118,15 @@ class OpenAITraceWriter:
 
     @staticmethod
     def _observation_text(request: Dict[str, Any]) -> str:
-        for message in reversed(request.get('input', [])):
+        raw_messages = request.get('input') or request.get('messages') or []
+        for message in reversed(raw_messages):
             content = message.get('content')
             if not isinstance(content, list):
                 continue
             for item in content:
                 text = item.get('text', '')
-                if text.startswith('Current OLI observation.'):
+                if (text.startswith('Current OLI observation.')
+                        or text.startswith('State:\n')):
                     return text
         return ''
 
@@ -398,9 +408,11 @@ setInterval(() => { if (refresh.checked) location.reload(); }, 3000);
         request_text = self._write_json(call_dir / 'request.json',
                                         saved_request)
         if not self.records:
-            self.system_prompt = next((item.get('content', '')
-                                       for item in request.get('input', [])
-                                       if item.get('role') == 'system'), '')
+            raw_messages = (
+                request.get('input') or request.get('messages') or [])
+            self.system_prompt = next(
+                (item.get('content', '')
+                 for item in raw_messages if item.get('role') == 'system'), '')
             self.tools = request.get('tools', [])
         observation = self._observation_text(request)
         record = {

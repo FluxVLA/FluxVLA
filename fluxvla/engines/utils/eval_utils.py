@@ -35,6 +35,7 @@ OPENVLA_V01_SYSTEM_PROMPT = (
 )
 
 ROBOSUITE_MINIMUM_VERSION = '1.5.0'
+ROBOSUITE_LIBERO_MINIMUM_VERSION = '1.4.0'
 ROBOSUITE_MAXIMUM_VERSION = '1.5.2'
 NVIDIA_EGL_VENDOR_JSON = """{
   "file_format_version": "1.0.0",
@@ -151,7 +152,8 @@ def configure_mujoco_egl_defaults() -> None:
         os.environ['__EGL_VENDOR_LIBRARY_FILENAMES'] = vendor_file
 
 
-def check_robosuite_runtime(context='simulation'):
+def check_robosuite_runtime(context='simulation',
+                            minimum_version=ROBOSUITE_MINIMUM_VERSION):
     """Validate robosuite only on code paths that actually need simulation."""
     configure_mujoco_egl_defaults()
     try:
@@ -163,12 +165,12 @@ def check_robosuite_runtime(context='simulation'):
             '`bash scripts/install_env.sh full`.') from exc
 
     robosuite_version = digit_version(robosuite.__version__)
-    if not (robosuite_version >= digit_version(ROBOSUITE_MINIMUM_VERSION)
+    if not (robosuite_version >= digit_version(minimum_version)
             and robosuite_version < digit_version(ROBOSUITE_MAXIMUM_VERSION)):
         raise RuntimeError(
             f'Robosuite=={robosuite.__version__} is used but incompatible '
             f'for {context}. Please install robosuite>='
-            f'{ROBOSUITE_MINIMUM_VERSION}, <{ROBOSUITE_MAXIMUM_VERSION}.')
+            f'{minimum_version}, <{ROBOSUITE_MAXIMUM_VERSION}.')
 
     if not hasattr(robosuite, 'load_controller_config'):
         raise RuntimeError(
@@ -190,7 +192,9 @@ def get_libero_env(task, resolution=256, controller='OSC_POSE'):
         env: The initialized Libero environment.
         task_description (str): The language description of the task.
     """
-    check_robosuite_runtime('LIBERO simulation evaluation')
+    check_robosuite_runtime(
+        'LIBERO simulation evaluation',
+        minimum_version=ROBOSUITE_LIBERO_MINIMUM_VERSION)
     try:
         libero_module = import_module('libero.libero')
         libero_envs = import_module('libero.libero.envs')

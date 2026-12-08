@@ -21,13 +21,13 @@ import random
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
+from fluxvla.policies.vla_policy import PolicyStop
 from ...utils.root import RUNNERS
 from ..policy_runner import (PolicyModelAdapter, PolicyRunnerMixin,
                              resolve_policy_options)
@@ -45,19 +45,6 @@ def _validate_policy_execution(policy, adapter, execution):
             or adapter is not None):
         raise ValueError('per_request requires HierarchicalPolicy with '
                          'completion_mode=disabled and no observation_adapter')
-
-
-@dataclass(frozen=True)
-class PolicyStop:
-    """A non-executing policy result, not an inference/server exception.
-
-    ``completed`` is agent-declared completion, not simulator verification.
-    Themis records both separately, saves artifacts and advances to the next
-    job without executing more actions or vetoing the agent's stop.
-    """
-
-    status: str
-    reason: str
 
 
 @RUNNERS.register_module()
@@ -78,7 +65,8 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
                  expected_unnorm_key: str = '',
                  policy: Mapping[str, Any] | None = None,
                  observation_adapter: Mapping[str, Any] | None = None,
-                 policy_execution: str = 'episode') -> None:
+                 policy_execution: str = 'episode',
+                 preserve_episode_history: bool | None = None) -> None:
         _validate_policy_execution(policy, observation_adapter,
                                    policy_execution)
         self.policy_execution = policy_execution
@@ -109,6 +97,9 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
             raise TypeError('denormalize_context must be a mapping')
         if not isinstance(expected_unnorm_key, str):
             raise TypeError('expected_unnorm_key must be a string')
+        if (preserve_episode_history is not None
+                and not isinstance(preserve_episode_history, bool)):
+            raise TypeError('preserve_episode_history must be a bool or None')
 
         self.vla = vla
         self.dataset = dataset
@@ -122,6 +113,9 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         self.denormalize_context = dict(denormalize_context or {})
         self.denormalize_per_action = denormalize_per_action
         self.expected_unnorm_key = expected_unnorm_key
+        self.preserve_episode_history = (
+            bool(getattr(vla, 'stateful_episode', False))
+            if preserve_episode_history is None else preserve_episode_history)
         if self.device.type == 'cuda':
             torch.cuda.set_device(self.device)
         self.vla.eval()
@@ -150,8 +144,14 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
             raise ValueError('Policy does not support per-request inference')
 
     def predict_action(
-            self, observation: Mapping[str, Any], unnorm_key: str,
-            policy_seed: int) -> tuple[np.ndarray | PolicyStop, float]:
+            self,
+            observation: Mapping[str, Any],
+            unnorm_key: str,
+            policy_seed: int,
+            *,
+            episode_id: str | None = None,
+            sequence: int | None = None
+    ) -> tuple[np.ndarray | PolicyStop, float]:
         """Predict directly, or plan then predict in this SAME process.
 
         Policy mode accepts one serial episode stream. A new episode must
@@ -160,8 +160,12 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         """
         self.last_prediction_metadata = {}
         if self.policy is None:
-            return self._predict_vla_action(observation, unnorm_key,
-                                            policy_seed)
+            return self._predict_vla_action(
+                observation,
+                unnorm_key,
+                policy_seed,
+                episode_id=episode_id,
+                sequence=sequence)
         if self.policy_execution == 'per_request':
             return self._predict_policy_request(observation, unnorm_key,
                                                 policy_seed)
@@ -308,7 +312,13 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         print('[FluxVLA][policy] VLA action chunk ready', flush=True)
         return actions
 
-    def _predict_vla_action(self, observation, unnorm_key, policy_seed):
+    def _predict_vla_action(self,
+                            observation,
+                            unnorm_key,
+                            policy_seed,
+                            *,
+                            episode_id=None,
+                            sequence=None):
         """Unchanged VLA preprocessing/precision/action contract."""
         if not isinstance(observation, Mapping):
             raise TypeError('observation must be a mapping')
@@ -326,7 +336,16 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
                 'FluxVLA dataset pipeline must return a mapping or a '
                 'tuple whose first item is a mapping')
         batch = dict(batch)
-        batch['reset_history'] = True
+        if self.preserve_episode_history:
+            if episode_id:
+                batch['episode_id'] = str(episode_id)
+            if sequence is not None:
+                batch['reset_history'] = int(sequence) <= 1
+            else:
+                batch['reset_history'] = bool(
+                    batch.get('reset_history', False))
+        else:
+            batch['reset_history'] = True
         if unnorm_key:
             batch['unnorm_key'] = unnorm_key
         batch['seed'] = int(policy_seed)
@@ -340,6 +359,8 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
         inference_time_s = time.perf_counter() - started
+        if isinstance(raw_actions, PolicyStop):
+            return raw_actions, inference_time_s
         request_context = {}
         raw_state = getattr(self.dataset, 'last_raw_state', None)
         if raw_state is not None:
@@ -506,18 +527,6 @@ def build_serving_runner_from_config(
         require_mapping(
             section_cfg.get('dataset', _MISSING),
             f'config.{section_name}.dataset'))
-    resolved_ckpt = resolve_checkpoint_path(
-        ckpt_path or server_cfg.get('ckpt_path')
-        or section_cfg.get('ckpt_path'))
-    stats_path = resolve_statistics_path(
-        server_cfg.get('norm_stats_path'), resolved_ckpt)
-    model_outputs_environment_actions = server_cfg.get(
-        'model_outputs_environment_actions', False)
-    if not model_outputs_environment_actions and stats_path is None:
-        raise FileNotFoundError(
-            'dataset_statistics.json is required to prove the action unit '
-            'contract')
-
     from fluxvla.engines import (build_dataset_from_cfg,
                                  build_transform_from_cfg, build_vla_from_cfg)
     from fluxvla.engines.utils import str_to_dtype
@@ -529,22 +538,45 @@ def build_serving_runner_from_config(
         raise KeyError('FluxVLA config must define `model` or '
                        '`inference_model`')
     vla = build_vla_from_cfg(model_cfg)
-    checkpoint_model_cfg = config_get(cfg, 'model', model_cfg)
-    load_checkpoint(
-        vla,
-        resolved_ckpt,
-        name_mapping=config_get(checkpoint_model_cfg, 'name_mapping'),
+    checkpoint_required = server_cfg.get('checkpoint_required')
+    if checkpoint_required is None:
+        checkpoint_required = bool(getattr(vla, 'requires_checkpoint', True))
+    else:
+        checkpoint_required = bool(checkpoint_required)
+    resolved_ckpt = resolve_checkpoint_path(
+        ckpt_path or server_cfg.get('ckpt_path')
+        or section_cfg.get('ckpt_path'),
+        required=checkpoint_required,
     )
+    stats_path = resolve_statistics_path(
+        server_cfg.get('norm_stats_path'), resolved_ckpt)
+    model_outputs_environment_actions = server_cfg.get(
+        'model_outputs_environment_actions', False)
+    if not model_outputs_environment_actions and stats_path is None:
+        raise FileNotFoundError(
+            'dataset_statistics.json is required to prove the action unit '
+            'contract')
+
+    checkpoint_model_cfg = config_get(cfg, 'model', model_cfg)
+    if resolved_ckpt is not None:
+        load_checkpoint(
+            vla,
+            resolved_ckpt,
+            name_mapping=config_get(checkpoint_model_cfg, 'name_mapping'),
+        )
     if stats_path is not None:
         with stats_path.open('r', encoding='utf-8') as stream:
             vla.norm_stats = json.load(stream)
 
+    model_root = (
+        resolved_ckpt.parent.parent
+        if resolved_ckpt is not None else Path.cwd())
     prepare_dataset_config(
         dataset_cfg=dataset_cfg,
         section_cfg=section_cfg,
         transport=transport,
         stats_path=stats_path,
-        model_root=resolved_ckpt.parent.parent,
+        model_root=model_root,
     )
     dataset = build_dataset_from_cfg(dataset_cfg)
 
@@ -585,6 +617,8 @@ def build_serving_runner_from_config(
             denormalize_per_action=server_cfg.get('denormalize_per_action',
                                                   False),
             expected_unnorm_key=str(transport.get('unnorm_key', '')),
+            preserve_episode_history=server_cfg.get(
+                'preserve_episode_history'),
             **policy_options,
         ))
 
@@ -613,8 +647,16 @@ def resolve_report_config_path(
     return path
 
 
-def resolve_report_result_root(value: Any, checkpoint_path: Path) -> Path:
-    checkpoint_root = checkpoint_path.parent.parent.resolve()
+def resolve_report_result_root(value: Any,
+                               checkpoint_path: Path | None,
+                               config_path: Path | None = None) -> Path:
+    if checkpoint_path is not None:
+        checkpoint_root = checkpoint_path.parent.parent.resolve()
+    elif config_path is not None:
+        checkpoint_root = (Path.cwd() / 'work_dirs' /
+                           config_path.stem).resolve()
+    else:
+        checkpoint_root = (Path.cwd() / 'work_dirs' / 'hosted_eval').resolve()
     if value is None:
         return checkpoint_root
     if not isinstance(value, (str, os.PathLike)) or not str(value).strip():
@@ -624,11 +666,16 @@ def resolve_report_result_root(value: Any, checkpoint_path: Path) -> Path:
     requested = Path(value).expanduser()
     if requested.is_absolute():
         return requested.resolve()
-    return (checkpoint_root / requested).resolve()
+    base_dir = (checkpoint_root if checkpoint_path is not None else Path.cwd())
+    return (base_dir / requested).resolve()
 
 
-def resolve_checkpoint_path(value: Any) -> Path:
+def resolve_checkpoint_path(value: Any,
+                            *,
+                            required: bool = True) -> Path | None:
     if not isinstance(value, (str, os.PathLike)) or not str(value):
+        if not required:
+            return None
         raise ValueError(
             'Checkpoint path is required via --ckpt-path, '
             'themis.server.ckpt_path, or the selected section.ckpt_path')
@@ -638,8 +685,11 @@ def resolve_checkpoint_path(value: Any) -> Path:
     return path
 
 
-def resolve_statistics_path(value: Any, checkpoint_path: Path) -> Path | None:
+def resolve_statistics_path(value: Any,
+                            checkpoint_path: Path | None) -> Path | None:
     explicit = value is not None
+    if not explicit and checkpoint_path is None:
+        return None
     path = (
         Path(value).expanduser().resolve() if explicit else
         checkpoint_path.parent.parent / 'dataset_statistics.json')

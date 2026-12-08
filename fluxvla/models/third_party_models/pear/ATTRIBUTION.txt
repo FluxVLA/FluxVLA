@@ -1,0 +1,11 @@
+PEAR (Post-training Engine for Agentic Robotics)
+Copyright contributors to the PEAR project
+https://github.com/mit-han-lab/pear
+Revision 88675f7f3bea834d474fe33d41bb294b1798a1bc
+SPDX-License-Identifier: Apache-2.0
+
+FluxVLA adapts the upstream environment prompts, action protocol, motion
+controllers and training recipes. The local implementations connect them to
+FluxVLA policies, vLLM serving and simulation runners. The upstream LICENSE
+and NOTICE accompany these adaptations. Model checkpoints and datasets are
+distributed separately under their respective terms.

@@ -27,7 +27,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -55,6 +55,8 @@ class _PendingPrediction:
     deadline: float
     received_at: float | None = None
     timeout_s: float | None = None
+    episode_id: str = ''
+    sequence: int | None = None
 
 
 @dataclass
@@ -83,7 +85,8 @@ class FluxVLAInferenceServer:
                  request_timeout_s: float = 120.0,
                  startup_timeout_s: float = 900.0,
                  deployment_id: str | None = None,
-                 server_mode: str = 'stateless') -> None:
+                 server_mode: str = 'stateless',
+                 sticky_episodes: bool = False) -> None:
         self.frontend_bind = _endpoint(frontend_bind, 'frontend_bind')
         self.backend_bind = _endpoint(backend_bind, 'backend_bind')
         self.evaluation_report_writer = evaluation_report_writer
@@ -102,12 +105,14 @@ class FluxVLAInferenceServer:
         self.startup_timeout_s = _positive_float(startup_timeout_s,
                                                  'startup_timeout_s')
         self.deployment_id = deployment_id or uuid.uuid4().hex
+        self.sticky_episodes = bool(sticky_episodes)
 
         self._workers: dict[bytes, _ModelWorker] = {}
         self._worker_ids: set[str] = set()
         self._idle_workers: deque[bytes] = deque()
         self._pending_predictions: deque[_PendingPrediction] = deque()
         self._predictions_by_id: dict[str, _PendingPrediction] = {}
+        self._episode_worker_affinity: OrderedDict[str, bytes] = OrderedDict()
         self._shutdown_started = False
         self._frontend = None
         self._backend = None
@@ -239,6 +244,21 @@ class FluxVLAInferenceServer:
         if not isinstance(unnorm_key, str):
             raise TypeError('header.unnorm_key must be a string')
         received_at = time.monotonic()
+        episode_id_raw = header.get('episode_id', '')
+        if episode_id_raw is None:
+            episode_id = ''
+        elif isinstance(episode_id_raw, str):
+            episode_id = episode_id_raw
+        else:
+            raise TypeError('header.episode_id must be a string')
+        sequence_raw = header.get('sequence')
+        if sequence_raw is None:
+            sequence = None
+        elif isinstance(sequence_raw,
+                        bool) or not isinstance(sequence_raw, int):
+            raise TypeError('header.sequence must be an integer')
+        else:
+            sequence = int(sequence_raw)
         pending = _PendingPrediction(
             route=route,
             request_id=request_id,
@@ -248,6 +268,8 @@ class FluxVLAInferenceServer:
             deadline=received_at + timeout_s,
             received_at=received_at,
             timeout_s=timeout_s,
+            episode_id=episode_id,
+            sequence=sequence,
         )
         self._pending_predictions.append(pending)
         self._predictions_by_id[request_id] = pending
@@ -364,11 +386,14 @@ class FluxVLAInferenceServer:
                             payload)
 
     def _dispatch_predictions(self) -> None:
+        if not self._pending_predictions:
+            return
+        now = time.monotonic()
+        retained: deque[_PendingPrediction] = deque()
         while self._pending_predictions:
-            pending = self._pending_predictions[0]
+            pending = self._pending_predictions.popleft()
             request_id = pending.request_id
-            if pending.deadline <= time.monotonic():
-                self._pending_predictions.popleft()
+            if pending.deadline <= now:
                 self._predictions_by_id.pop(request_id, None)
                 self._send_frontend_error(
                     pending.route,
@@ -376,11 +401,20 @@ class FluxVLAInferenceServer:
                     TimeoutError('prediction expired while queued'),
                     error_type='timeout')
                 continue
-            worker = self._next_idle_worker()
+            worker = self._select_worker_for_prediction(pending)
             if worker is None:
-                return
-            self._pending_predictions.popleft()
+                retained.append(pending)
+                if not self.sticky_episodes:
+                    retained.extend(self._pending_predictions)
+                    self._pending_predictions.clear()
+                    break
+                continue
             worker.prediction = pending
+            extra_header: dict[str, Any] = {}
+            if pending.episode_id:
+                extra_header['episode_id'] = pending.episode_id
+            if pending.sequence is not None:
+                extra_header['sequence'] = pending.sequence
             self._send_worker(
                 'predict',
                 worker,
@@ -388,7 +422,32 @@ class FluxVLAInferenceServer:
                 policy_seed=pending.policy_seed,
                 unnorm_key=pending.unnorm_key,
                 payload=pending.payload,
+                **extra_header,
             )
+        self._pending_predictions = retained
+
+    def _select_worker_for_prediction(
+            self, pending: _PendingPrediction) -> _ModelWorker | None:
+        if self.sticky_episodes and pending.episode_id:
+            if pending.sequence is None or pending.sequence > 1:
+                preferred_id = self._episode_worker_affinity.get(
+                    pending.episode_id)
+                preferred = (
+                    self._workers.get(preferred_id)
+                    if preferred_id is not None else None)
+                if preferred is not None:
+                    if not preferred.is_idle:
+                        return None
+                    self._episode_worker_affinity.move_to_end(
+                        pending.episode_id)
+                    return preferred
+        worker = self._next_idle_worker()
+        if worker is not None and self.sticky_episodes and pending.episode_id:
+            self._episode_worker_affinity[pending.episode_id] = worker.identity
+            self._episode_worker_affinity.move_to_end(pending.episode_id)
+            while len(self._episode_worker_affinity) > 2048:
+                self._episode_worker_affinity.popitem(last=False)
+        return worker
 
     def _next_idle_worker(self) -> _ModelWorker | None:
         while self._idle_workers:
@@ -563,7 +622,7 @@ def _prediction_diagnostics(worker_id, request_id, stack_dump_after_s):
 
 
 def run_model_worker(config_path: str,
-                     ckpt_path: str,
+                     ckpt_path: str | None,
                      backend_endpoint: str,
                      worker_id: str,
                      node_id: str,
@@ -631,10 +690,16 @@ def run_model_worker(config_path: str,
                 observation = decode_frame(payload)
                 if not isinstance(observation, Mapping):
                     raise TypeError('prediction payload must be a mapping')
+                episode = {}
+                if getattr(runner, 'preserve_episode_history', False):
+                    episode = dict(
+                        episode_id=header.get('episode_id'),
+                        sequence=header.get('sequence'))
                 prediction, inference_time_s = runner.predict_action(
                     observation,
                     unnorm_key=str(header.get('unnorm_key', '')),
                     policy_seed=_required_int(header, 'policy_seed'),
+                    **episode,
                 )
                 backend.send_multipart([
                     encode_header(
@@ -668,7 +733,7 @@ def run_model_worker(config_path: str,
 
 def build_evaluation_report_writer_from_config(
         cfg: Any,
-        ckpt_path: str,
+        ckpt_path: str | None,
         config_path: str | os.PathLike | None = None) -> Any:
     """Build the report writer without loading a model replica."""
     themis_cfg = require_mapping(config_get(cfg, 'themis'), 'config.themis')
@@ -685,12 +750,18 @@ def build_evaluation_report_writer_from_config(
                          '`inference`')
     section_cfg = require_mapping(
         config_get(cfg, section_name), f'config.{section_name}')
+    checkpoint_required = bool(server_cfg.get('checkpoint_required', True))
     resolved_ckpt = resolve_checkpoint_path(
         ckpt_path or server_cfg.get('ckpt_path')
-        or section_cfg.get('ckpt_path'))
+        or section_cfg.get('ckpt_path'),
+        required=checkpoint_required,
+    )
     resolved_config_path = resolve_report_config_path(cfg, config_path)
     result_root = resolve_report_result_root(
-        reporting_cfg.get('result_output_dir'), resolved_ckpt)
+        reporting_cfg.get('result_output_dir'),
+        resolved_ckpt,
+        config_path=resolved_config_path,
+    )
     report_eval_source = config_get(cfg, 'eval', section_cfg)
     report_eval_config = copy.deepcopy(
         dict(require_mapping(report_eval_source, 'config.eval metadata')))
@@ -727,7 +798,7 @@ def build_evaluation_report_writer_from_config(
 
 def launch_server_task(*,
                        config_path: str,
-                       ckpt_path: str,
+                       ckpt_path: str | None,
                        device: str,
                        frontend_bind: str,
                        backend_bind: str,
@@ -760,11 +831,12 @@ def launch_server_task(*,
             os.environ.get('FLUXVLA_DEPLOYMENT_ID')
             or os.environ.get('TORCHELASTIC_RUN_ID'))
     if not deployment_id:
+        ckpt_token = str(Path(ckpt_path).resolve()) if ckpt_path else 'hosted'
         stable = '{}:{}:{}:{}'.format(
             os.environ.get('MASTER_ADDR', '127.0.0.1'),
             os.environ.get('MASTER_PORT', '29500'),
             Path(config_path).resolve(),
-            Path(ckpt_path).resolve(),
+            ckpt_token,
         )
         deployment_id = hashlib.sha256(stable.encode()).hexdigest()[:32]
 
@@ -841,7 +913,7 @@ def _terminate_on_server_failure(process: multiprocessing.Process,
         os.kill(parent_pid, signal.SIGTERM)
 
 
-def _server_process_main(*, config_path: str, ckpt_path: str,
+def _server_process_main(*, config_path: str, ckpt_path: str | None,
                          cfg_options: Mapping[str, Any], frontend_bind: str,
                          backend_bind: str, expected_workers: int,
                          max_pending_requests: int, request_timeout_s: float,
@@ -852,6 +924,11 @@ def _server_process_main(*, config_path: str, ckpt_path: str,
     cfg = Config.fromfile(config_path)
     if cfg_options:
         cfg.merge_from_dict(dict(cfg_options))
+    themis_cfg = require_mapping(config_get(cfg, 'themis'), 'config.themis')
+    server_cfg = get_server_config(themis_cfg)
+    sticky_episodes = bool(
+        server_cfg.get('sticky_episodes',
+                       server_cfg.get('preserve_episode_history', False)))
     report_writer = build_evaluation_report_writer_from_config(
         cfg, ckpt_path=ckpt_path, config_path=config_path)
     server = FluxVLAInferenceServer(
@@ -863,7 +940,8 @@ def _server_process_main(*, config_path: str, ckpt_path: str,
         request_timeout_s=request_timeout_s,
         startup_timeout_s=startup_timeout_s,
         deployment_id=deployment_id,
-        server_mode=get_server_config(cfg.themis).get('mode', 'stateless'),
+        server_mode=server_cfg.get('mode', 'stateless'),
+        sticky_episodes=sticky_episodes,
     )
     server.run()
 

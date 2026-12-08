@@ -23,6 +23,19 @@ import torch
 from fluxvla.engines.utils.root import POLICIES
 
 
+@dataclass(frozen=True)
+class PolicyStop:
+    """A non-executing policy result, not an inference/server exception.
+
+    ``completed`` is agent-declared completion, not simulator verification.
+    Themis records both separately, saves artifacts and advances to the next
+    job without executing more actions or vetoing the agent's stop.
+    """
+
+    status: str
+    reason: str
+
+
 @dataclass
 class PolicyOutput:
     """A native action chunk or a non-execution status, never dummy actions."""
