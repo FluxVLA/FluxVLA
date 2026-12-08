@@ -191,7 +191,8 @@ def replace_vit_attn_with_flash_attn():
     Attention._flash_attn = _flash_attn
 
 
-replace_vit_attn_with_flash_attn()
+if torch.cuda.is_available():
+    replace_vit_attn_with_flash_attn()
 ####
 
 input_dim_t = Union[int, Tuple[int, int]]

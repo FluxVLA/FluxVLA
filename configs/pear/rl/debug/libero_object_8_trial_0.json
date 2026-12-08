@@ -1,0 +1,17 @@
+{
+  "source": "pear_libero_object_mtp_validation/EVAL-libero_object-qwen3.8-27b-pear-2026_12_04-10_36_24/cot_traces/episodes/task08_trial00--success=True.json",
+  "env": {
+    "suite": "libero_object",
+    "task_id": 8,
+    "trial_id": 0
+  },
+  "actions": [
+    {"arm": {"x": 4.0, "y": -22.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}},
+    {"arm": {"x": 0.0, "y": 0.0, "z": -25.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}},
+    {"arm": {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": -6.0}},
+    {"arm": {"x": 0.0, "y": 0.0, "z": 25.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}},
+    {"arm": {"x": 10.0, "y": 40.0, "z": 5.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}},
+    {"arm": {"x": 2.0, "y": 8.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}},
+    {"arm": {"x": 0.0, "y": 0.0, "z": -26.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}, "gripper": {"width": 0.0}}
+  ]
+}

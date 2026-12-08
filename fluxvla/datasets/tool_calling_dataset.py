@@ -163,3 +163,239 @@ class ToolCallingRobocasaDataset:
             'reset_history': bool(inputs.get('is_new_episode', False)),
         }
         return batch, images[0]
+
+
+@DATASETS.register_module()
+class PearLiberoDataset:
+    """Prepare native 512x512 LIBERO observations for MIT PEAR."""
+
+    def __init__(self,
+                 norm_stats: Any = None,
+                 task_suite_name: str = None,
+                 norm_stats_key: str = None,
+                 img_keys: List[str] = None,
+                 camera_names: List[str] = None,
+                 resize_size: Any = 512) -> None:
+        del norm_stats, task_suite_name, norm_stats_key
+        self.img_keys = img_keys or [
+            'agentview_image', 'robot0_eye_in_hand_image'
+        ]
+        self.camera_names = camera_names or ['agentview', 'wrist']
+        if len(self.img_keys) != len(self.camera_names):
+            raise ValueError(
+                'PearLiberoDataset img_keys and camera_names must have '
+                'matching lengths.')
+        self.resize_size = resize_size
+
+    def _prepare_image(self, image: np.ndarray) -> np.ndarray:
+        image = np.asarray(image)[::-1, ::-1].copy()
+        if self.resize_size is not None:
+            if isinstance(self.resize_size, int):
+                target_h = target_w = int(self.resize_size)
+            else:
+                target_h, target_w = (int(self.resize_size[0]),
+                                      int(self.resize_size[1]))
+            if image.shape[:2] != (target_h, target_w):
+                image = np.asarray(
+                    Image.fromarray(image).resize((target_w, target_h),
+                                                  Image.Resampling.LANCZOS))
+        return image
+
+    def __call__(self, inputs: Dict[str, Any]):
+        images = []
+        for image_key in self.img_keys:
+            if image_key not in inputs:
+                raise KeyError(f'Missing LIBERO image key: {image_key!r}')
+            images.append(self._prepare_image(inputs[image_key]))
+
+        batch = {
+            'images': images,
+            'image_names': list(self.camera_names),
+            'task_description': str(inputs['task_description']),
+            'eef_pos': np.asarray(inputs['robot0_eef_pos']).copy(),
+            'eef_quat': np.asarray(inputs['robot0_eef_quat']).copy(),
+            'gripper_qpos': np.asarray(inputs['robot0_gripper_qpos']).copy(),
+            'reset_history': bool(inputs.get('is_new_episode', False)),
+        }
+        if 'robot0_joint_pos' in inputs:
+            batch['joint_pos'] = np.asarray(inputs['robot0_joint_pos']).copy()
+        if inputs.get('episode_id') is not None:
+            batch['episode_id'] = str(inputs['episode_id'])
+        return batch, images[0]
+
+
+@DATASETS.register_module()
+class PearRobodojoDataset:
+    """Prepare native 640x480 RoboDojo ARX X5 observations for MIT PEAR.
+
+    Accepts both FluxThemis flat RoboDojo dictionaries (``cam_high``,
+    ``cam_left_wrist``, ``cam_right_wrist``, ``left_ee_pose``,
+    ``right_ee_pose``, ``left_gripper_qpos``, ``right_gripper_qpos``) and
+    nested raw RoboDojo observation dictionaries (``vision``, ``state``,
+    ``instruction``).
+    """
+
+    def __init__(self,
+                 norm_stats: Any = None,
+                 unnorm_key: str = None,
+                 img_keys: List[str] = None,
+                 camera_names: List[str] = None,
+                 resize_size: Any = (480, 640),
+                 urdf_path: str = None) -> None:
+        del norm_stats, unnorm_key
+        self.img_keys = img_keys or [
+            'cam_high', 'cam_left_wrist', 'cam_right_wrist'
+        ]
+        self.camera_names = camera_names or [
+            'head', 'left_wrist', 'right_wrist'
+        ]
+        if len(self.img_keys) != len(self.camera_names):
+            raise ValueError(
+                'PearRobodojoDataset img_keys and camera_names must have '
+                'matching lengths.')
+        self.resize_size = resize_size
+        self.urdf_path = urdf_path
+        self._left_kin = None
+        self._right_kin = None
+        if urdf_path:
+            from fluxvla.transforms.kinematics import URDFKinematics
+            self._left_kin = URDFKinematics(
+                urdf_path=urdf_path,
+                arm_joint_names=[f'fl_joint{i}' for i in range(1, 7)],
+                ee_link_name='fl_link6',
+            )
+            self._right_kin = URDFKinematics(
+                urdf_path=urdf_path,
+                arm_joint_names=[f'fr_joint{i}' for i in range(1, 7)],
+                ee_link_name='fr_link6',
+            )
+        self.last_raw_state = None
+        self.last_debug = {}
+
+    def _prepare_image(self, image: np.ndarray) -> np.ndarray:
+        image = np.asarray(image).copy()
+        if self.resize_size is not None:
+            if isinstance(self.resize_size, int):
+                target_h = target_w = int(self.resize_size)
+            else:
+                target_h, target_w = (int(self.resize_size[0]),
+                                      int(self.resize_size[1]))
+            if image.shape[:2] != (target_h, target_w):
+                image = np.asarray(
+                    Image.fromarray(image).resize((target_w, target_h),
+                                                  Image.Resampling.LANCZOS))
+        return image
+
+    def _extract_images(self, inputs: Dict[str, Any]) -> List[np.ndarray]:
+        vision = inputs.get('vision')
+        images = []
+        for idx, img_key in enumerate(self.img_keys):
+            cam_name = self.camera_names[idx]
+            if img_key in inputs:
+                raw = inputs[img_key]
+            elif isinstance(vision, dict) and cam_name in vision:
+                raw = vision[cam_name]
+            elif cam_name in inputs:
+                raw = inputs[cam_name]
+            else:
+                raise KeyError(f'Missing RoboDojo camera image {img_key!r} '
+                               f'(or {cam_name!r}).')
+            images.append(self._prepare_image(raw))
+        return images
+
+    def _fk_pose(self, kin: Any, q_arm: np.ndarray) -> np.ndarray:
+        from fluxvla.models.vlas.pear_controllers import matrix_to_quat_wxyz
+        mat = kin.forward_kinematics(np.asarray(q_arm, dtype=np.float64))
+        pos = np.asarray(mat[:3, 3], dtype=np.float64)
+        quat = matrix_to_quat_wxyz(mat[:3, :3])
+        return np.concatenate([pos, quat]).astype(np.float32)
+
+    def __call__(self, inputs: Dict[str, Any]):
+        images = self._extract_images(inputs)
+        state_block = inputs.get('state')
+
+        states = inputs.get('states')
+        if states is not None:
+            states_arr = np.asarray(states, dtype=np.float32).reshape(14)
+        elif isinstance(state_block, dict):
+            left_arm = np.asarray(
+                state_block['left_arm']['joint_pos'], dtype=np.float32)[:6]
+            right_arm = np.asarray(
+                state_block['right_arm']['joint_pos'], dtype=np.float32)[:6]
+            left_fingers = np.asarray(
+                state_block['left_gripper']['joint_pos'], dtype=np.float32)
+            right_fingers = np.asarray(
+                state_block['right_gripper']['joint_pos'], dtype=np.float32)
+            left_g01 = float(np.clip(left_fingers[0] / 0.044, 0.0, 1.0))
+            right_g01 = float(np.clip(right_fingers[0] / 0.044, 0.0, 1.0))
+            states_arr = np.concatenate(
+                [left_arm, [left_g01], right_arm,
+                 [right_g01]]).astype(np.float32)
+        else:
+            states_arr = None
+
+        if 'left_ee_pose' in inputs and 'right_ee_pose' in inputs:
+            left_ee = np.asarray(
+                inputs['left_ee_pose'], dtype=np.float32).reshape(7)
+            right_ee = np.asarray(
+                inputs['right_ee_pose'], dtype=np.float32).reshape(7)
+        elif isinstance(state_block, dict):
+            left_ee = np.asarray(
+                state_block['left_arm']['ee_pose'],
+                dtype=np.float32).reshape(7)
+            right_ee = np.asarray(
+                state_block['right_arm']['ee_pose'],
+                dtype=np.float32).reshape(7)
+        elif (states_arr is not None and self._left_kin is not None
+              and self._right_kin is not None):
+            left_ee = self._fk_pose(self._left_kin, states_arr[:6])
+            right_ee = self._fk_pose(self._right_kin, states_arr[7:13])
+        else:
+            raise KeyError(
+                'PearRobodojoDataset requires left_ee_pose/right_ee_pose '
+                '(or nested state.*.ee_pose, or urdf_path with 14D states).')
+
+        if 'left_gripper_qpos' in inputs and 'right_gripper_qpos' in inputs:
+            left_grip = np.asarray(
+                inputs['left_gripper_qpos'], dtype=np.float32).reshape(-1)[:1]
+            right_grip = np.asarray(
+                inputs['right_gripper_qpos'], dtype=np.float32).reshape(-1)[:1]
+        elif isinstance(state_block, dict):
+            lf = np.asarray(
+                state_block['left_gripper']['joint_pos'], dtype=np.float32)
+            rf = np.asarray(
+                state_block['right_gripper']['joint_pos'], dtype=np.float32)
+            left_grip = np.array([np.clip(np.sum(lf[:2]) / 0.088, 0.0, 1.0)],
+                                 dtype=np.float32)
+            right_grip = np.array([np.clip(np.sum(rf[:2]) / 0.088, 0.0, 1.0)],
+                                  dtype=np.float32)
+        elif states_arr is not None:
+            left_grip = states_arr[6:7].copy()
+            right_grip = states_arr[13:14].copy()
+        else:
+            raise KeyError(
+                'PearRobodojoDataset requires left_gripper_qpos and '
+                'right_gripper_qpos.')
+
+        task_description = str(
+            inputs.get('task_description',
+                       inputs.get('task', inputs.get('instruction', ''))))
+        if states_arr is not None:
+            self.last_raw_state = states_arr.copy()
+        self.last_debug = {'task_description': task_description}
+
+        batch = {
+            'images': images,
+            'image_names': list(self.camera_names),
+            'task_description': task_description,
+            'left_ee_pose': left_ee.copy(),
+            'right_ee_pose': right_ee.copy(),
+            'left_gripper_qpos': left_grip.copy(),
+            'right_gripper_qpos': right_grip.copy(),
+            'reset_history': bool(inputs.get('is_new_episode', False)),
+        }
+        if states_arr is not None:
+            batch['states'] = states_arr.copy()
+        if inputs.get('episode_id') is not None:
+            batch['episode_id'] = str(inputs['episode_id'])
+        return batch, images[0]

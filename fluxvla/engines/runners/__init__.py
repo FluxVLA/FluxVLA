@@ -25,6 +25,7 @@ from .fluxbisim_aloha_inference_runner import \
 from .fluxbisim_base_inference_runner import \
     BaseInferenceRunnerSim  # noqa: F401, F403
 from .franka_inference_runner import FrankaInferenceRunner  # noqa: F401, F403
+from .pear_rl_train_runner import PearRLTrainRunner  # noqa: F401, F403
 from .serving.serving_runner import FluxVLAServingRunner  # noqa: F401, F403
 from .textvqa_eval_runner import TextVQAEvalRunner  # noqa: F401, F403
 

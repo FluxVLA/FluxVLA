@@ -1212,6 +1212,7 @@ If you use VLM-based SARM annotation, place the official SARM VLM under `./check
 <summary><b>Supports API-based model inference</b></summary>
 
 - Supports GPT-6 Astra and MiniMax M3.1 Flash inference via APIs and tool-calling policies, without local model checkpoints.
+- Evaluates the multi-turn PEAR policy using the released Qwen3.8-27B-PEAR checkpoint served over vLLM. [PEAR evaluation guide](docs/pear.md) · [Model weights](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR)
 
 </details>
 

@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Dict, Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import tqdm
@@ -652,9 +653,18 @@ class LiberoEvalRunner(BaseEvalRunner):
                     if env is not None:
                         env.close()
                     task = task_suite.get_task(task_id)
+                    # LIBERO stores the initial states as NumPy arrays.
+                    with torch.serialization.safe_globals([
+                        (np.core.multiarray._reconstruct,
+                         'numpy.core.multiarray._reconstruct'), np.ndarray,
+                            np.dtype,
+                            type(np.dtype(np.float64)),
+                            type(np.dtype(np.float32))
+                    ]):
+                        raw_init_states = task_suite.get_task_init_states(
+                            task_id)
                     initial_states = self._repeat_initial_states(
-                        task_suite.get_task_init_states(task_id),
-                        self.num_trials_per_task)
+                        raw_init_states, self.num_trials_per_task)
                     # Preserve the historical 256px render floor for local
                     # policies, while allowing API-hosted VLMs to request a
                     # larger source render instead of upscaling a 256px frame.
@@ -737,6 +747,7 @@ class LiberoEvalRunner(BaseEvalRunner):
                 task_episodes[task_id] += 1.0
                 task_durations[task_id] += episode_duration
                 trial_success_grid[task_id, trial_id] = float(bool(done))
+                saved_video_path = None
                 if self._should_save_rollout_video(done):
                     # Keep videos with the summary/logs for this exact run,
                     # matching the standard checkpoint-eval layout:
@@ -747,7 +758,7 @@ class LiberoEvalRunner(BaseEvalRunner):
                         rollout_dir = os.path.expanduser(rollout_dir)
                         if not os.path.isabs(rollout_dir):
                             rollout_dir = os.path.join(video_root, rollout_dir)
-                    save_rollout_video(
+                    saved_video_path = save_rollout_video(
                         replay_images,
                         f'task{task_id}_trial{trial_id}',
                         success=done,
@@ -756,6 +767,21 @@ class LiberoEvalRunner(BaseEvalRunner):
                         log_file=log_file,
                         rollout_dir=rollout_dir,
                         save_multi_view=self.save_multi_view_rollout_videos)
+                on_eval_episode_end = getattr(self.vla, 'on_eval_episode_end',
+                                              None)
+                if callable(on_eval_episode_end):
+                    on_eval_episode_end(
+                        task_id=task_id,
+                        trial_id=trial_id,
+                        task_description=task_description,
+                        task_suite_name=self.task_suite_name,
+                        success=bool(done),
+                        steps=max(t - self.num_steps_wait, 0),
+                        duration_seconds=episode_duration,
+                        video_path=saved_video_path,
+                        run_dir=self.run_dir,
+                        rank=rank,
+                    )
                 rank_success_rate = (
                     rank_success_count / rank_episode_count * 100)
                 self._write_rank_progress(progress_dir, rank,

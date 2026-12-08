@@ -363,7 +363,14 @@ class FluxVLAEvaluationReportWriter:
                  report_kind=None):
         self.result_root = Path(result_root).expanduser().resolve()
         self.config_path = str(Path(config_path).expanduser().resolve())
-        self.ckpt_path = str(Path(ckpt_path).expanduser().resolve())
+        if ckpt_path is None or not str(ckpt_path).strip():
+            self.ckpt_path = ''
+            self._ckpt_stem = Path(self.config_path).stem
+            self._ckpt_name = Path(self.config_path).stem
+        else:
+            self.ckpt_path = str(Path(ckpt_path).expanduser().resolve())
+            self._ckpt_stem = Path(self.ckpt_path).stem
+            self._ckpt_name = Path(self.ckpt_path).name
         if not isinstance(eval_config, Mapping):
             raise EvaluationEventError('eval_config must be a mapping')
         self.eval_config = dict(eval_config)
@@ -1538,8 +1545,7 @@ class FluxVLAEvaluationReportWriter:
 
     def _allocate_run_dir(self, run_name: str) -> tuple[str, Path]:
         """Allocate a timestamp run id without overwriting prior runs."""
-        checkpoint_root = (
-            self.result_root / 'eval_runs' / Path(self.ckpt_path).stem)
+        checkpoint_root = (self.result_root / 'eval_runs' / self._ckpt_stem)
         now = time.time()
         for second_offset in range(86400):
             timestamp = time.strftime('%Y_%m_%d-%H_%M_%S',
@@ -1606,7 +1612,7 @@ class FluxVLAEvaluationReportWriter:
                            max_time) -> None:
         with (state.run_dir / 'summary.csv').open(
                 'w', newline='', encoding='utf-8') as stream:
-            stream.write(f'{Path(self.ckpt_path).name}\n')
+            stream.write(f'{self._ckpt_name}\n')
             writer = csv.writer(stream)
             writer.writerow(['', self.task_suite_name, 'Overall'])
             writer.writerow([
