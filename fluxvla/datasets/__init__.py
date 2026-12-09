@@ -18,6 +18,7 @@ from .dataset_wrapper import *  # noqa: F401, F403
 from .language_chunk_parquet_dataset import *  # noqa: F401, F403
 from .lerobot_subtask_dataset import LeRobotSubtaskDataset  # noqa: F401
 from .llava_format_dataset import LLaVAFormatDataset  # noqa: F401
+from .mcap_dataset import McapDataset  # noqa: F401
 from .parquet_dataset import *  # noqa: F401, F403
 from .parquet_dataset_v3 import *  # noqa: F401, F403
 from .robodojo_dataset import *  # noqa: F401, F403

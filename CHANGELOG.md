@@ -14,6 +14,11 @@ the latest tag, together with this changelog's documentation additions.
 
 ### Added
 
+- `McapDataset` for training directly from raw MCAP robot recordings (ROS 2,
+  JSON and Protobuf channels) with causal multi-stream alignment, JPEG/PNG,
+  raw and H.264/H.265 video cameras, end-effector poses relative to a moving
+  frame, per-episode statistics and cached indexes, plus a GR00T N1.5 TRON2 +
+  WUJI hand example config. See `docs/mcap_dataset.md`.
 - FluxVLA technical report.
 - Deterministic CPU unit tests for language and vision backbones, VLA policies,
   action heads, projectors, and KV caches.
