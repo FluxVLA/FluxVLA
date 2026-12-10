@@ -28,6 +28,8 @@ Usage::
     )
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Sequence, Union
 
@@ -66,8 +68,10 @@ def _cache_key(
     reg_weight: float,
     terminal_weight: float,
     settle_weight: float,
+    solver_signature: tuple = (),
 ) -> tuple:
-    return (T, dt, tracking_weight, reg_weight, terminal_weight, settle_weight)
+    return (T, dt, tracking_weight, reg_weight, terminal_weight, settle_weight,
+            solver_signature)
 
 
 def _build_templates(
@@ -152,6 +156,7 @@ def _solve_one_dof(
     v_lim: float,
     a_lim: float,
     j_lim: float,
+    require_converged: bool = False,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
     """Solve a single DOF — safe to call from a thread."""
     P = cache['P']
@@ -224,10 +229,7 @@ def _solve_one_dof(
             A=A_template,
             l=l_all,
             u=u_all,
-            verbose=False,
-            max_iter=2000,
-            polishing=False,
-            eps_abs=1e-2)
+            **cache['solver_settings'])
         cache['solvers'][d] = prob
     else:
         prob.update(q=c_vec, l=l_all, u=u_all)
@@ -244,6 +246,11 @@ def _solve_one_dof(
         x0[off_a + 0] = init_acceleration * _dt
     prob.warm_start(x=x0, y=np.zeros(m))
     res = prob.solve()
+
+    if require_converged and (res.info.status != 'solved' or res.x is None
+                              or not np.isfinite(res.x).all()):
+        raise RuntimeError('Joint MPC did not converge for DOF %d: %s'
+                           % (d, res.info.status))
 
     if res.info.status not in ('solved', 'solved inaccurate'):
         print(f'[OSQP] suboptimal solution: {res.info.status} '
@@ -279,6 +286,8 @@ def joint_mpc(
     terminal_weight: float = 0.0,
     settle_weight: float = 0.0,
     parallel: bool = True,
+    solver_settings: dict = None,
+    require_converged: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Per-joint MPC smoothing via OSQP.
 
@@ -311,6 +320,8 @@ def joint_mpc(
         settle_weight: When > 0, adds soft cost on v[-1] → 0
             (default 0.0).
         parallel: Use thread parallelism for per-DOF solves (default True).
+        solver_settings: Optional OSQP settings, isolated in the solver cache.
+        require_converged: Reject non-solved/nonfinite results when enabled.
 
     Returns:
         (positions, velocities, accelerations) each of shape
@@ -335,14 +346,17 @@ def joint_mpc(
     jerk_limits = broadcast_limits(max_jerk, n_dof)
 
     T = len(targets)
+    settings = dict(verbose=False, max_iter=2000, polishing=False, eps_abs=1e-2)
+    settings.update(solver_settings or {})
     ck = _cache_key(T, dt, tracking_weight, reg_weight, terminal_weight,
-                    settle_weight)
+                    settle_weight, tuple(sorted(settings.items())))
 
     # ── Retrieve or build template (main thread) ───────────────────────────
     if ck not in _solver_cache:
         tmpl = _build_templates(T, dt, tracking_weight, reg_weight,
                                 terminal_weight, settle_weight)
         tmpl['solvers'] = [None] * n_dof
+        tmpl['solver_settings'] = settings
         _solver_cache[ck] = tmpl
     cache = _solver_cache[ck]
     if len(cache['solvers']) < n_dof:
@@ -370,6 +384,7 @@ def joint_mpc(
                     float(vel_limits[d]),
                     float(acc_limits[d]),
                     float(jerk_limits[d]),
+                    require_converged,
                 )
                 futures[f] = d
 
@@ -391,6 +406,7 @@ def joint_mpc(
                 float(vel_limits[d]),
                 float(acc_limits[d]),
                 float(jerk_limits[d]),
+                require_converged,
             )
             positions[:, d] = q_opt
             velocities[:, d] = v_opt

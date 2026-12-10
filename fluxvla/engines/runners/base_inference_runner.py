@@ -231,10 +231,8 @@ class BaseInferenceRunner:
         self._enable_profiling = cfg.get('enable_profiling', True)
 
         self._zmq_context = zmq.Context()
-        self._zmq_socket = self._zmq_context.socket(zmq.REQ)
-        self._zmq_socket.setsockopt(zmq.RCVTIMEO, int(timeout_s * 1000))
-        self._zmq_socket.setsockopt(zmq.SNDTIMEO, int(timeout_s * 1000))
-        self._zmq_socket.connect(self._server_address)
+        self._zmq_timeout_ms = int(timeout_s * 1000)
+        self._reset_zmq_socket()
         self._zmq_lock = threading.Lock()
 
         self._call_count = 0
@@ -248,6 +246,27 @@ class BaseInferenceRunner:
         self._resp_bytes = 0
         self.last_profile = {}
 
+    def _reset_zmq_socket(self):
+        """Discard the REQ state after failure, without retrying an action."""
+        import zmq
+        previous = getattr(self, '_zmq_socket', None)
+        if previous is not None:
+            previous.close(linger=0)
+        self._zmq_socket = self._zmq_context.socket(zmq.REQ)
+        self._zmq_socket.setsockopt(zmq.RCVTIMEO, self._zmq_timeout_ms)
+        self._zmq_socket.setsockopt(zmq.SNDTIMEO, self._zmq_timeout_ms)
+        self._zmq_socket.connect(self._server_address)
+
+    def _request_remote(self, request):
+        import zmq
+        with self._zmq_lock:
+            try:
+                self._zmq_socket.send(request)
+                return self._zmq_socket.recv()
+            except zmq.error.ZMQError:
+                self._reset_zmq_socket()
+                raise
+
     def ping(self) -> bool:
         """Health-check the remote ZMQ server."""
         if not self._use_remote:
@@ -256,9 +275,7 @@ class BaseInferenceRunner:
         import zmq
         try:
             request = msgpack.packb({'endpoint': 'ping'})
-            with self._zmq_lock:
-                self._zmq_socket.send(request)
-                raw = self._zmq_socket.recv()
+            raw = self._request_remote(request)
             resp = msgpack.unpackb(raw, raw=False)
             return resp.get('status') == 'ok'
         except zmq.error.ZMQError:
@@ -487,9 +504,7 @@ class BaseInferenceRunner:
         t_serialize = time.perf_counter() - t0
 
         t1 = time.perf_counter()
-        with self._zmq_lock:
-            self._zmq_socket.send(request)
-            raw_response = self._zmq_socket.recv()
+        raw_response = self._request_remote(request)
         fmt_tag = FORMAT_PROTOBUF if self._serializer == 'protobuf' else 0
         response = decode_predict_response(raw_response, fmt=fmt_tag)
         t_zmq = time.perf_counter() - t1

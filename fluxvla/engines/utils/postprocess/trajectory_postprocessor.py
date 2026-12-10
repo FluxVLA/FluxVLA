@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -152,11 +154,18 @@ class TrajectoryPostprocessor:
         # ── Solver ────────────────────────────────────────────────────────
         tracking_weight = float(self.config.get('tracking_weight', 3.0))
         max_vel = self.config.get('max_velocity', 5.0)
-        max_acc = float(self.config.get('max_acceleration', 20.0))
-        max_jerk = float(self.config.get('max_jerk', 20.0))
+        max_acc = self.config.get('max_acceleration', 20.0)
+        max_jerk = self.config.get('max_jerk', 20.0)
 
         if self._method == 'joint_mpc':
-            pos_dof, vel_dof, acc_dof = joint_mpc(
+            formulation = self.config.get('formulation', 'full_state')
+            if formulation == 'full_state':
+                solve = joint_mpc
+            elif formulation == 'condensed':
+                from .condensed_mpc import joint_mpc as solve
+            else:
+                raise ValueError(f'Unknown joint MPC formulation: {formulation}')
+            pos_dof, vel_dof, acc_dof = solve(
                 targets=targets,
                 dt=traj.dt,
                 init_position=init_pos,
@@ -176,6 +185,8 @@ class TrajectoryPostprocessor:
                         'settle_weight',
                         1.0 if self._mode == 'settle' else 0.0,
                     )),
+                solver_settings=self.config.get('solver_settings'),
+                require_converged=self.config.get('require_converged', False),
             )
         else:
             pos_dof, vel_dof, acc_dof = ruckig_filter(

@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..utils.postprocess import Trajectory, TrajectoryPostprocessor
 from ..utils.root import RUNNERS
 from ..utils.trajectory_utils import resample_remaining
 from .base_inference_runner import BaseInferenceRunner
@@ -55,6 +56,7 @@ class FrankaInferenceRunner(BaseInferenceRunner):
                  async_execution: bool = False,
                  execute_horizon: int = None,
                  observation_timeout: float = 15.0,
+                 postprocess_config: dict = None,
                  *args,
                  **kwargs):
         """Initialize Franka-specific defaults and runtime options."""
@@ -66,6 +68,18 @@ class FrankaInferenceRunner(BaseInferenceRunner):
         self.async_execution = async_execution
         self.execute_horizon = execute_horizon
         self.observation_timeout = observation_timeout
+        self.postprocess_config = postprocess_config or {}
+        if (self.postprocess_config.get('enabled', False)
+                and self.action_mode != 'joint'):
+            raise ValueError('Franka trajectory postprocessing requires '
+                             "action_mode='joint'")
+        operator_config = kwargs.get('operator') or {}
+        if (self.postprocess_config.get('enabled', False)
+                and operator_config.get('command_mode', 'joint') != 'joint'):
+            raise ValueError('Franka trajectory postprocessing requires '
+                             "operator.command_mode='joint'")
+        self.trajectory_postprocessor = TrajectoryPostprocessor(
+            self.postprocess_config)
 
         # Set Franka-specific camera defaults used by the training configs.
         if 'camera_names' not in kwargs or kwargs['camera_names'] is None:
@@ -200,7 +214,8 @@ class FrankaInferenceRunner(BaseInferenceRunner):
         # seven arm dimensions plus one gripper width.
         qpos = np.concatenate([
             self._joint_state_to_qpos(ros_obs['arms'][arm]['joint_state'],
-                                      ros_obs['arms'][arm]['gripper_width'])
+                                      ros_obs['arms'][arm]['gripper_width'],
+                                      self.ros_operator.joint_names)
             for arm in self.active_arms
         ],
                               axis=0)
@@ -305,8 +320,49 @@ class FrankaInferenceRunner(BaseInferenceRunner):
     GRIPPER_CLOSED = 0.0
 
     def _postprocess_actions(self, raw_action):
-        """Denormalize and snap near-closed grippers to fully closed."""
+        """Process arm joints and handle grippers separately."""
         actions = super()._postprocess_actions(raw_action)
+        self._validate_action_width(actions)
+        if len(actions) == 0:
+            raise ValueError('Franka targets must not be empty')
+        if not np.isfinite(actions).all():
+            raise ValueError('Franka targets, including grippers, must be finite')
+        if self.postprocess_config.get('enabled', False):
+            dof_indices = [
+                arm_index * 8 + joint_index
+                for arm_index in range(len(self.active_arms))
+                for joint_index in range(7)
+            ]
+            trajectory = Trajectory(
+                t0=self._action_ctx.inference_start,
+                dt=self.dt,
+                positions=actions)
+            previous = getattr(self._prev_ctx, 'trajectory', None)
+            processor = self.trajectory_postprocessor
+            if previous is None:
+                state = getattr(self._action_ctx, 'state', None)
+                if state is None:
+                    raise ValueError('Initial Franka joint state is required '
+                                     'for trajectory postprocessing')
+                state = np.asarray(state, dtype=float)
+                if (state.ndim != 1 or len(state) < len(self.active_arms) * 8
+                        or not np.isfinite(state[dof_indices]).all()):
+                    raise ValueError('Invalid initial Franka joint state')
+                # Start from observed q; the first chunk assumes rest.
+                previous = Trajectory(
+                    t0=trajectory.t0,
+                    dt=self.dt,
+                    positions=state[None, :],
+                    velocities=np.zeros_like(state[None, :]),
+                    accelerations=np.zeros_like(state[None, :]))
+                processor = TrajectoryPostprocessor(
+                    dict(self.postprocess_config, num_stitch=0))
+            trajectory = processor.process(trajectory, dof_indices, previous)
+            if not np.isfinite(trajectory.positions).all():
+                raise ValueError('Franka postprocessed joint targets '
+                                 'must be finite')
+            self._action_ctx.trajectory = trajectory
+            actions = trajectory.positions
         for arm_index in range(len(self.active_arms)):
             col = self._get_arm_action_slice(arm_index).start + 7
             if col >= actions.shape[1]:
@@ -395,6 +451,8 @@ class FrankaInferenceRunner(BaseInferenceRunner):
 
     def _validate_action_width(self, actions):
         """Ensure each active arm has a full 8D action block."""
+        if actions.ndim != 2:
+            raise ValueError('Franka actions must be a 2D action chunk')
         required = len(self.active_arms) * 8
         if actions.shape[1] < required:
             raise ValueError(
@@ -425,25 +483,35 @@ class FrankaInferenceRunner(BaseInferenceRunner):
     def _build_arm_observation_from_frame(self, frame, arm):
         """Build joint, pose, and gripper observation for one arm."""
         joint_state = frame[f'{arm}_arm']
+        pose = frame.get(f'{arm}_pose')
+        if pose is None:
+            pose = self._franka_state_to_pose_stamped(
+                frame[f'{arm}_franka_state'])
         return {
-            'joint_state':
-            joint_state,
-            'pose':
-            self._franka_state_to_pose_stamped(frame[f'{arm}_franka_state']),
-            'gripper_width':
-            self._joint_state_to_gripper_width(joint_state),
+            'joint_state': joint_state,
+            'pose': pose,
+            'gripper_width': self._joint_state_to_gripper_width(joint_state),
         }
 
     @staticmethod
-    def _joint_state_to_qpos(joint_state, gripper_width):
+    def _joint_state_to_qpos(joint_state, gripper_width, joint_names=None):
         """Convert Franka JointState and gripper width to model qpos."""
-        positions = np.asarray(joint_state.position, dtype=np.float32)
-        if positions.shape[0] < 7:
+        names = list(joint_state.name)
+        joint_names = joint_names or [f'panda_joint{i}' for i in range(1, 8)]
+        if (len(joint_names) != 7 or len(set(joint_names)) != 7
+                or len(names) != len(set(names))
+                or len(names) != len(joint_state.position)):
+            raise ValueError('Ambiguous Franka joint names or positions')
+        values = dict(zip(names, joint_state.position))
+        if any(name not in values for name in joint_names):
+            raise ValueError('Franka JointState is missing configured arm joints')
+        positions = np.asarray([values[name] for name in joint_names],
+                               dtype=np.float32)
+        if not np.isfinite(positions).all() or not np.isfinite(gripper_width):
             raise ValueError(
-                'Franka joint state must contain at least 7 arm joints, '
-                f'got {positions.shape[0]}')
+                'Franka joint state and gripper width must be finite')
         return np.concatenate(
-            (positions[:7], np.array([gripper_width], dtype=np.float32)),
+            (positions, np.array([gripper_width], dtype=np.float32)),
             axis=0)
 
     @staticmethod
