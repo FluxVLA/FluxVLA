@@ -17,6 +17,7 @@ import os
 
 from mmengine import Config, DictAction
 
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description='Train a model with the given configuration.')
@@ -26,9 +27,11 @@ def parse_args():
         required=True,
         help='Path to the configuration file.',
     )
-    parser.add_argument('--runtime', choices=('full', 'remote-franka'),
-                        default='full',
-                        help='Load only the ROS Franka client for remote inference.')
+    parser.add_argument(
+        '--runtime',
+        choices=('full', 'remote-franka'),
+        default='full',
+        help='Load only the ROS Franka client for remote inference.')
     parser.add_argument(
         '--ckpt-path',
         type=str,
@@ -60,7 +63,8 @@ if __name__ == '__main__':
     if args.runtime == 'remote-franka' and (
             cfg.inference.type != 'FrankaInferenceRunner'
             or cfg.inference.get('remote_inference') is None):
-        raise ValueError('remote-franka runtime requires a remote Franka runner')
+        raise ValueError(
+            'remote-franka runtime requires a remote Franka runner')
     inference_runner = build_runner_from_cfg(cfg.inference)
     try:
         inference_runner.run_setup()

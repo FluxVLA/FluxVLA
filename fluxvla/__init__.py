@@ -14,8 +14,8 @@
 
 import os as _os
 
-# Explicit ROS client runtime; training/model registration remains in full mode.
-if _os.environ.get("FLUXVLA_RUNTIME") == "remote-franka":
+# ROS client runtime; full mode retains model and training registration.
+if _os.environ.get('FLUXVLA_RUNTIME') == 'remote-franka':
     from .engines import *  # noqa: F401, F403
 else:
     import transformers
@@ -25,11 +25,13 @@ else:
     transformers_maximum_version = '5.3.1'
     transformers_version = digit_version(transformers.__version__)
 
-    assert (transformers_version >= digit_version(transformers_minimum_version) and
-            transformers_version < digit_version(transformers_maximum_version)), \
-        f'Transformers=={transformers.__version__} is used but incompatible. ' \
-        f'Please install transformers>={transformers_minimum_version}, ' \
-        f'<{transformers_maximum_version}.'
+    assert (
+        transformers_version >= digit_version(transformers_minimum_version)
+        and transformers_version < digit_version(transformers_maximum_version)
+    ), (f'Transformers=={transformers.__version__} '
+        'is used but incompatible. '
+        f'Please install transformers>={transformers_minimum_version}, '
+        f'<{transformers_maximum_version}.')
 
     from .collators import *  # noqa: E402, F401, F403
     from .datasets import *  # noqa: E402, F401, F403

@@ -29,7 +29,6 @@ Usage::
 """
 
 from __future__ import annotations
-
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Sequence, Union
 
@@ -62,13 +61,13 @@ _solver_cache: dict = {}
 
 
 def _cache_key(
-    T: int,
-    dt: float,
-    tracking_weight: float,
-    reg_weight: float,
-    terminal_weight: float,
-    settle_weight: float,
-    solver_signature: tuple = (),
+        T: int,
+        dt: float,
+        tracking_weight: float,
+        reg_weight: float,
+        terminal_weight: float,
+        settle_weight: float,
+        solver_signature: tuple = (),
 ) -> tuple:
     return (T, dt, tracking_weight, reg_weight, terminal_weight, settle_weight,
             solver_signature)
@@ -249,8 +248,8 @@ def _solve_one_dof(
 
     if require_converged and (res.info.status != 'solved' or res.x is None
                               or not np.isfinite(res.x).all()):
-        raise RuntimeError('Joint MPC did not converge for DOF %d: %s'
-                           % (d, res.info.status))
+        raise RuntimeError('Joint MPC did not converge for DOF %d: %s' %
+                           (d, res.info.status))
 
     if res.info.status not in ('solved', 'solved inaccurate'):
         print(f'[OSQP] suboptimal solution: {res.info.status} '
@@ -346,7 +345,8 @@ def joint_mpc(
     jerk_limits = broadcast_limits(max_jerk, n_dof)
 
     T = len(targets)
-    settings = dict(verbose=False, max_iter=2000, polishing=False, eps_abs=1e-2)
+    settings = dict(
+        verbose=False, max_iter=2000, polishing=False, eps_abs=1e-2)
     settings.update(solver_settings or {})
     ck = _cache_key(T, dt, tracking_weight, reg_weight, terminal_weight,
                     settle_weight, tuple(sorted(settings.items())))

@@ -14,11 +14,11 @@
 
 import os as _os
 
-# Explicit ROS client runtime; training/model registration remains in full mode.
-if _os.environ.get("FLUXVLA_RUNTIME") == "remote-franka":
+# ROS client runtime; full mode retains model and training registration.
+if _os.environ.get('FLUXVLA_RUNTIME') == 'remote-franka':
     from .base_operator import BaseOperator
-    from .franka_operator import FrankaOperator
     from .franka_dual_operator import FrankaDualOperator
+    from .franka_operator import FrankaOperator
 else:
     from .aloha_operator import AlohaOperator  # noqa: F401, F403
     from .base_operator import BaseOperator  # noqa: F401, F403

@@ -326,7 +326,8 @@ class FrankaInferenceRunner(BaseInferenceRunner):
         if len(actions) == 0:
             raise ValueError('Franka targets must not be empty')
         if not np.isfinite(actions).all():
-            raise ValueError('Franka targets, including grippers, must be finite')
+            raise ValueError(
+                'Franka targets, including grippers, must be finite')
         if self.postprocess_config.get('enabled', False):
             dof_indices = [
                 arm_index * 8 + joint_index
@@ -504,15 +505,15 @@ class FrankaInferenceRunner(BaseInferenceRunner):
             raise ValueError('Ambiguous Franka joint names or positions')
         values = dict(zip(names, joint_state.position))
         if any(name not in values for name in joint_names):
-            raise ValueError('Franka JointState is missing configured arm joints')
+            raise ValueError(
+                'Franka JointState is missing configured arm joints')
         positions = np.asarray([values[name] for name in joint_names],
                                dtype=np.float32)
         if not np.isfinite(positions).all() or not np.isfinite(gripper_width):
             raise ValueError(
                 'Franka joint state and gripper width must be finite')
         return np.concatenate(
-            (positions, np.array([gripper_width], dtype=np.float32)),
-            axis=0)
+            (positions, np.array([gripper_width], dtype=np.float32)), axis=0)
 
     @staticmethod
     def _joint_state_to_gripper_width(joint_state):

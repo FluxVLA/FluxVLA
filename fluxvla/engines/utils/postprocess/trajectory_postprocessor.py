@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from __future__ import annotations
-
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -164,7 +163,8 @@ class TrajectoryPostprocessor:
             elif formulation == 'condensed':
                 from .condensed_mpc import joint_mpc as solve
             else:
-                raise ValueError(f'Unknown joint MPC formulation: {formulation}')
+                raise ValueError(
+                    f'Unknown joint MPC formulation: {formulation}')
             pos_dof, vel_dof, acc_dof = solve(
                 targets=targets,
                 dt=traj.dt,
