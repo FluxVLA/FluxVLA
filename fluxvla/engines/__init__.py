@@ -12,19 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os as _os
-
 from .utils import *  # noqa: F401, F403
 from .utils.heterogeneous_runtime import import_heterogeneous_runtime_symbols
 
-# ROS client runtime; full mode retains model and training registration.
-if _os.environ.get('FLUXVLA_RUNTIME') == 'remote-franka':
-    from .operators import *  # noqa: F401, F403
-    from .runners import *  # noqa: F401, F403
-else:
-    import_heterogeneous_runtime_symbols(__name__, globals(), {
-        'metrics': None,
-        'operators': None,
-        'processors': None,
-        'runners': None,
-    })
+import_heterogeneous_runtime_symbols(__name__, globals(), {
+    'metrics': None,
+    'operators': None,
+    'processors': None,
+    'runners': None,
+})

@@ -13,9 +13,14 @@
 # limitations under the License.
 
 import argparse
-import os
 
 from mmengine import Config, DictAction
+
+from fluxvla.engines import build_runner_from_cfg, initialize_overwatch
+from fluxvla.engines.utils.torch_utils import \
+    configure_inference_attention_defaults
+
+overwatch = initialize_overwatch(__name__)
 
 
 def parse_args():
@@ -27,11 +32,6 @@ def parse_args():
         required=True,
         help='Path to the configuration file.',
     )
-    parser.add_argument(
-        '--runtime',
-        choices=('full', 'remote-franka'),
-        default='full',
-        help='Load only the ROS Franka client for remote inference.')
     parser.add_argument(
         '--ckpt-path',
         type=str,
@@ -49,25 +49,13 @@ def parse_args():
 
 
 if __name__ == '__main__':
-    args, _ = parse_args()
-    os.environ['FLUXVLA_RUNTIME'] = args.runtime
-    from fluxvla.engines import build_runner_from_cfg
-    from fluxvla.engines.utils.torch_utils import \
-        configure_inference_attention_defaults
     configure_inference_attention_defaults()
+    args, _ = parse_args()
     cfg = Config.fromfile(args.config)
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
     cfg.inference.cfg = cfg
     cfg.inference.ckpt_path = args.ckpt_path
-    if args.runtime == 'remote-franka' and (
-            cfg.inference.type != 'FrankaInferenceRunner'
-            or cfg.inference.get('remote_inference') is None):
-        raise ValueError(
-            'remote-franka runtime requires a remote Franka runner')
     inference_runner = build_runner_from_cfg(cfg.inference)
-    try:
-        inference_runner.run_setup()
-        inference_runner.run()
-    finally:
-        inference_runner.cleanup()
+    inference_runner.run_setup()
+    inference_runner.run()

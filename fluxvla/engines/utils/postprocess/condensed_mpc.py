@@ -10,7 +10,6 @@ bounds, terminal/settle weights, and default OSQP settings follow joint_mpc.py.
 Initialization, stitching and execution stay in the original postprocessor.
 The bound rows keep the original v, a*dt and j*dt units (no new row scaling).
 """
-from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
