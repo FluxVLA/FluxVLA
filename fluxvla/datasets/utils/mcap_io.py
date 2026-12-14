@@ -11,254 +11,52 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Low-level MCAP reading helpers.
+"""Helpers for reading ROS 2 (CDR) MCAP recordings."""
 
-Message payloads are decoded according to each channel's
-``message_encoding`` (ROS 2 CDR, Protobuf or JSON), so the same code reads
-recordings made by ``ros2 bag record`` and by framework-agnostic writers.
-Field extraction is duck-typed: ROS 2, Protobuf and JSON variants of the
-common schemas (``JointState``, ``PoseStamped``, ``TFMessage``,
-``CompressedImage``, ``Image``) expose the same field names.
-"""
+from typing import Any, Dict, Iterator, List, Sequence, Tuple
 
-import base64
-import inspect
-import json
-import os
-from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
-
+import av
 import cv2
 import numpy as np
+from mcap.reader import make_reader
+from mcap_ros2.decoder import DecoderFactory
+from scipy.spatial.transform import Rotation
 
 __all__ = [
-    'McapFile', 'extract_feature', 'decode_image', 'decode_video',
-    'feature_name', 'format_poses', 'is_keyframe', 'iter_transforms',
-    'pose_matrices', 'raw_feature_key', 'read_metadata', 'video_codec'
+    'open_reader', 'read_topics', 'read_metadata', 'extract_feature',
+    'iter_transforms', 'pose_matrices', 'format_poses', 'is_keyframe',
+    'read_camera_frames'
 ]
 
 
-def _require_mcap():
-    try:
-        from mcap.reader import make_reader
-    except ImportError as exc:  # pragma: no cover - import guard
-        raise ImportError(
-            'Reading MCAP files requires the `mcap` package. Install it with '
-            '`pip install mcap mcap-ros2-support`.') from exc
-    return make_reader
+def open_reader(stream):
+    """Return an indexed MCAP reader that decodes ROS 2 messages."""
+    return make_reader(stream, decoder_factories=[DecoderFactory()])
 
 
-def _to_namespace(value: Any) -> Any:
-    if isinstance(value, dict):
-        return SimpleNamespace(
-            **{key: _to_namespace(item)
-               for key, item in value.items()})
-    if isinstance(value, list):
-        return [_to_namespace(item) for item in value]
-    return value
+def read_topics(reader, path: str) -> Dict[str, str]:
+    """Map each topic to its schema name.
 
-
-class _JsonDecoderFactory:
-    """Decode ``json`` channels into attribute-accessible objects."""
-
-    def decoder_for(self, message_encoding: str, schema) -> Optional[Any]:
-        if message_encoding != 'json':
-            return None
-        return lambda data: _to_namespace(json.loads(data))
-
-
-def _decoder_factories() -> List[Any]:
-    factories: List[Any] = [_JsonDecoderFactory()]
-    try:
-        from mcap_ros2.decoder import DecoderFactory as Ros2DecoderFactory
-        factories.append(Ros2DecoderFactory())
-    except ImportError:
-        pass
-    try:
-        from mcap_protobuf.decoder import \
-            DecoderFactory as ProtobufDecoderFactory
-        factories.append(ProtobufDecoderFactory())
-    except ImportError:
-        pass
-    return factories
-
-
-def _supports_kwarg(func, name: str) -> bool:
-    try:
-        return name in inspect.signature(func).parameters
-    except (TypeError, ValueError):  # pragma: no cover - builtins
-        return False
-
-
-class McapFile:
-    """An indexed MCAP file with lazy per-channel decoders.
-
-    The underlying file handle is opened on first use and reopened after a
-    ``fork`` so a single instance can be shared with DataLoader workers.
-
-    Args:
-        path (str): Path to the ``.mcap`` file.
+    Truncated files raise :class:`mcap.exceptions.McapError` from
+    ``get_summary``; complete files without a summary section are rejected
+    because random access needs the index.
     """
-
-    def __init__(self, path: str) -> None:
-        self.path = os.path.abspath(path)
-        self._pid = None
-        self._file = None
-        self._reader = None
-        self._factories = None
-        self._decoders: Dict[int, Any] = {}
-
-    def _ensure_open(self) -> None:
-        if self._reader is not None and self._pid == os.getpid():
-            return
-        make_reader = _require_mcap()
-        self._file = open(self.path, 'rb')
-        self._reader = make_reader(self._file)
-        self._pid = os.getpid()
-        self._decoders = {}
-        if self._factories is None:
-            self._factories = _decoder_factories()
-
-    def close(self) -> None:
-        if self._file is not None and self._pid == os.getpid():
-            self._file.close()
-        self._file = None
-        self._reader = None
-        self._pid = None
-
-    def __getstate__(self):
-        return {'path': self.path}
-
-    def __setstate__(self, state):
-        self.__init__(state['path'])
-
-    @property
-    def reader(self):
-        self._ensure_open()
-        return self._reader
-
-    def summary(self):
-        """Return the file summary, raising if the index is missing."""
-        try:
-            summary = self.reader.get_summary()
-        except Exception:  # noqa: BLE001 - mcap raises several record errors
-            summary = None
-        if summary is None or summary.statistics is None:
-            raise RuntimeError(
-                f'MCAP file {self.path} has no summary section. It is '
-                'probably truncated or still being written; random access '
-                'requires a complete, indexed file.')
-        return summary
-
-    def topics(self) -> Dict[str, Tuple[str, str]]:
-        """Map each topic to ``(schema name, message encoding)``."""
-        summary = self.summary()
-        topics = {}
-        for channel in summary.channels.values():
-            schema = summary.schemas.get(channel.schema_id)
-            topics[channel.topic] = (schema.name if schema else '',
-                                     channel.message_encoding)
-        return topics
-
-    def decode(self, schema, channel, message) -> Any:
-        decoder = self._decoders.get(channel.id)
-        if decoder is None:
-            for factory in self._factories:
-                decoder = factory.decoder_for(channel.message_encoding, schema)
-                if decoder is not None:
-                    break
-            if decoder is None:
-                raise ValueError(
-                    f'No decoder for topic {channel.topic!r} with encoding '
-                    f'{channel.message_encoding!r} and schema '
-                    f'{getattr(schema, "name", None)!r}. Install '
-                    '`mcap-ros2-support` (ROS 2) or `mcap-protobuf-support` '
-                    '(Protobuf).')
-            self._decoders[channel.id] = decoder
-        return decoder(message.data)
-
-    def iter_raw(self,
-                 topics: Sequence[str],
-                 start_ns: Optional[int] = None,
-                 end_ns: Optional[int] = None) -> Iterator[Tuple]:
-        """Yield ``(schema, channel, message)`` in log-time order.
-
-        ``start_ns`` is inclusive and ``end_ns`` exclusive.
-        """
-        reader = self.reader
-        kwargs = dict(topics=list(topics), log_time_order=True)
-        iter_messages = reader.iter_messages
-        # mcap>=1.6 renamed the time bounds and deprecated the old names.
-        if _supports_kwarg(iter_messages, 'starting_at'):
-            if start_ns is not None:
-                kwargs['starting_at'] = int(start_ns)
-            if end_ns is not None:
-                kwargs['ending_before'] = int(end_ns)
-        else:
-            if start_ns is not None:
-                kwargs['start_time'] = int(start_ns)
-            if end_ns is not None:
-                kwargs['end_time'] = int(end_ns)
-        yield from iter_messages(**kwargs)
-
-    def read_at(self, topic_times: Dict[str, int]) -> Dict[str, Any]:
-        """Decode the messages logged on ``topic`` exactly at ``time``."""
-        if not topic_times:
-            return {}
-        start = min(topic_times.values())
-        end = max(topic_times.values()) + 1
-        found = {}
-        for schema, channel, message in self.iter_raw(
-                list(topic_times), start, end):
-            topic = channel.topic
-            if topic in found or message.log_time != topic_times[topic]:
-                continue
-            found[topic] = self.decode(schema, channel, message)
-            if len(found) == len(topic_times):
-                break
-        missing = set(topic_times) - set(found)
-        if missing:
-            raise KeyError(f'Messages not found in {self.path}: ' +
-                           ', '.join(f'{topic}@{topic_times[topic]}'
-                                     for topic in sorted(missing)))
-        return found
-
-    def read_range(self, topic: str, start_ns: int, end_ns: int) -> List[Any]:
-        """Decode all messages of ``topic`` logged in ``[start, end]``."""
-        return [
-            self.decode(schema, channel, message) for schema, channel, message
-            in self.iter_raw([topic], start_ns, end_ns + 1)
-        ]
+    summary = reader.get_summary()
+    if summary is None:
+        raise ValueError(f'{path} has no MCAP summary section; random access '
+                         'requires an indexed recording.')
+    return {
+        channel.topic: summary.schemas[channel.schema_id].name
+        for channel in summary.channels.values()
+    }
 
 
-def read_metadata(mcap_file: McapFile) -> Dict[str, Dict[str, str]]:
+def read_metadata(reader) -> Dict[str, Dict[str, str]]:
     """Return all metadata records as ``{name: {key: value}}``."""
     metadata = {}
-    for record in mcap_file.reader.iter_metadata():
-        metadata.setdefault(record.name, {}).update(dict(record.metadata))
+    for record in reader.iter_metadata():
+        metadata.setdefault(record.name, {}).update(record.metadata)
     return metadata
-
-
-def _stamp_ns(stamp) -> int:
-    seconds = getattr(stamp, 'sec', None)
-    if seconds is None:
-        seconds = getattr(stamp, 'seconds', 0)
-    # ROS 2 uses ``nanosec``, Foxglove JSON ``nsec`` and Protobuf ``nanos``.
-    for name in ('nanosec', 'nsec', 'nanos'):
-        nanoseconds = getattr(stamp, name, None)
-        if nanoseconds is not None:
-            break
-    return int(seconds) * 1_000_000_000 + int(nanoseconds or 0)
-
-
-def message_time_ns(decoded: Any) -> Optional[int]:
-    """Return the header/timestamp stamp of a decoded message if present."""
-    header = getattr(decoded, 'header', None)
-    if header is not None and hasattr(header, 'stamp'):
-        return _stamp_ns(header.stamp)
-    if hasattr(decoded, 'timestamp'):
-        return _stamp_ns(decoded.timestamp)
-    return None
 
 
 def _pose_vector(position, orientation) -> np.ndarray:
@@ -269,96 +67,56 @@ def _pose_vector(position, orientation) -> np.ndarray:
                     dtype=np.float64)
 
 
-def _select_joints(decoded: Any, field: str,
-                   joints: Optional[Sequence[str]]) -> np.ndarray:
-    names = getattr(decoded, 'name', None)
-    if names is None:
-        # foxglove.JointStates: a list of per-joint records.
-        records = list(decoded.joints)
-        names = [record.name for record in records]
-        values = [getattr(record, field) for record in records]
-    else:
-        values = list(getattr(decoded, field))
-    if joints is None:
-        if len(values) != len(names):
-            raise ValueError(
-                f'JointState field {field!r} has {len(values)} values for '
-                f'{len(names)} joints.')
+def _joint_values(decoded: Any, spec: Dict[str, Any]) -> np.ndarray:
+    field = spec.get('field', 'position')
+    values = list(getattr(decoded, field))
+    if len(values) != len(decoded.name):
+        raise ValueError(f'JointState field {field!r} on {spec["topic"]!r} '
+                         f'has {len(values)} values for {len(decoded.name)} '
+                         'joints.')
+    if 'joints' not in spec:
         return np.asarray(values, dtype=np.float64)
-    index = {name: i for i, name in enumerate(names)}
-    try:
-        return np.asarray([values[index[name]] for name in joints],
-                          dtype=np.float64)
-    except KeyError as exc:
-        raise KeyError(f'Joint {exc.args[0]!r} not found in message joints '
-                       f'{list(names)}.') from None
-    except IndexError:
-        raise ValueError(f'JointState field {field!r} is empty or shorter '
-                         'than the joint names.') from None
+    index = {name: i for i, name in enumerate(decoded.name)}
+    missing = [name for name in spec['joints'] if name not in index]
+    if missing:
+        raise KeyError(f'Joints {missing} not found on {spec["topic"]!r}; '
+                       f'available joints are {list(decoded.name)}.')
+    return np.asarray([values[index[name]] for name in spec['joints']],
+                      dtype=np.float64)
+
+
+def extract_feature(decoded: Any, schema: str, spec: Dict[str,
+                                                          Any]) -> np.ndarray:
+    """Extract a flat float vector from a decoded ROS 2 message.
+
+    ``sensor_msgs/msg/JointState`` returns the ``field`` (default
+    ``position``) of all joints or of ``joints`` in that order.
+    ``geometry_msgs/msg/PoseStamped`` returns ``[x, y, z, qx, qy, qz, qw]``.
+    Any other schema requires ``field``, a dotted path to a numeric value.
+    """
+    if schema == 'sensor_msgs/msg/JointState':
+        return _joint_values(decoded, spec)
+    if schema == 'geometry_msgs/msg/PoseStamped':
+        return _pose_vector(decoded.pose.position, decoded.pose.orientation)
+    if 'field' not in spec:
+        raise ValueError(f'Feature on {spec["topic"]!r} ({schema}) needs a '
+                         '`field`.')
+    value = decoded
+    for part in spec['field'].split('.'):
+        value = getattr(value, part)
+    return np.asarray(value, dtype=np.float64).reshape(-1)
 
 
 def iter_transforms(decoded: Any) -> Iterator[Tuple[str, str, np.ndarray]]:
-    """Yield ``(parent, child, [x, y, z, qx, qy, qz, qw])`` per transform.
-
-    Handles ROS ``tf2_msgs/TFMessage`` and ``foxglove.FrameTransforms``.
-    """
+    """Yield ``(parent, child, [x, y, z, qx, qy, qz, qw])`` per transform."""
     for transform in decoded.transforms:
-        header = getattr(transform, 'header', None)
-        parent = (
-            header.frame_id if header is not None else getattr(
-                transform, 'parent_frame_id'))
-        inner = getattr(transform, 'transform', transform)
-        yield (str(parent), str(getattr(transform, 'child_frame_id')),
-               _pose_vector(inner.translation, inner.rotation))
-
-
-def _tf_vector(decoded: Any, child_frame: str,
-               parent_frame: Optional[str]) -> Optional[np.ndarray]:
-    for parent, child, vector in iter_transforms(decoded):
-        if child == child_frame and parent_frame in (None, parent):
-            return vector
-    return None
-
-
-def _get_path(decoded: Any, path: str) -> Any:
-    value = decoded
-    for part in path.split('.'):
-        value = getattr(value, part)
-    return value
-
-
-def feature_name(spec: Dict[str, Any]) -> str:
-    """Return a stable, unique name for a low-dimensional feature spec."""
-    if spec.get('name'):
-        return str(spec['name'])
-    parts = [spec['topic']]
-    if spec.get('child_frame'):
-        parts.append(spec['child_frame'])
-    if spec.get('field'):
-        parts.append(spec['field'])
-    if spec.get('relative_to'):
-        parts.append(f'in({feature_name(spec["relative_to"])})')
-    if spec.get('rotation'):
-        parts.append(spec['rotation'])
-    return ':'.join(parts)
-
-
-def raw_feature_key(spec: Dict[str, Any]) -> str:
-    """Key of the raw message stream a spec reads, ignoring post-processing."""
-    raw = {
-        key: spec[key]
-        for key in ('topic', 'field', 'joints', 'child_frame', 'parent_frame')
-        if spec.get(key) is not None
-    }
-    return json.dumps(raw, sort_keys=True)
-
-
-POSE_ROTATIONS = ('quat', 'rot6d', 'quat_rot6d')
+        yield (transform.header.frame_id, transform.child_frame_id,
+               _pose_vector(transform.transform.translation,
+                            transform.transform.rotation))
 
 
 def pose_matrices(poses: np.ndarray) -> np.ndarray:
     """Convert (N, 7) ``[x, y, z, qx, qy, qz, qw]`` poses to (N, 4, 4)."""
-    from scipy.spatial.transform import Rotation
     matrices = np.tile(np.eye(4), (len(poses), 1, 1))
     matrices[:, :3, :3] = Rotation.from_quat(poses[:, 3:7]).as_matrix()
     matrices[:, :3, 3] = poses[:, :3]
@@ -366,190 +124,85 @@ def pose_matrices(poses: np.ndarray) -> np.ndarray:
 
 
 def format_poses(matrices: np.ndarray, rotation: str) -> np.ndarray:
-    """Flatten ``(N, 4, 4)`` poses as position plus a rotation encoding.
+    """Flatten time-ordered (N, 4, 4) poses into position plus rotation.
 
-    ``quat`` gives ``[x, y, z, qx, qy, qz, qw]``; ``rot6d`` gives the first
-    two rotation-matrix columns ``[x, y, z, R[:, 0], R[:, 1]]``;
-    ``quat_rot6d`` concatenates both rotation encodings (13 values).
-
-    ``matrices`` must be in time order: quaternion signs are made continuous
-    so that consecutive frames never jump between ``q`` and ``-q``.
+    ``quat`` gives ``[x, y, z, qx, qy, qz, qw]``, ``rot6d`` gives
+    ``[x, y, z, R[:, 0], R[:, 1]]`` and ``quat_rot6d`` both (13 values).
+    Quaternions take SciPy's sign on the first frame and are kept
+    sign-continuous afterwards, so ``q`` never jumps to ``-q``.
     """
-    from scipy.spatial.transform import Rotation
-    if rotation not in POSE_ROTATIONS:
-        raise ValueError(f'rotation must be one of {POSE_ROTATIONS}, '
+    if rotation not in ('quat', 'rot6d', 'quat_rot6d'):
+        raise ValueError("rotation must be 'quat', 'rot6d' or 'quat_rot6d', "
                          f'got {rotation!r}.')
     rotations = matrices[:, :3, :3]
     parts = [matrices[:, :3, 3]]
-    if rotation in ('quat', 'quat_rot6d'):
+    if rotation != 'rot6d':
         quats = Rotation.from_matrix(rotations).as_quat()
-        if len(quats) > 1:
-            flips = np.einsum('ij,ij->i', quats[1:], quats[:-1]) < 0
-            signs = np.cumprod(np.where(flips, -1.0, 1.0))
-            quats[1:] *= signs[:, None]
+        flips = np.einsum('ij,ij->i', quats[1:], quats[:-1]) < 0
+        quats[1:] *= np.cumprod(np.where(flips, -1.0, 1.0))[:, None]
         parts.append(quats)
-    if rotation in ('rot6d', 'quat_rot6d'):
+    if rotation != 'quat':
         parts.extend([rotations[:, :, 0], rotations[:, :, 1]])
     return np.concatenate(parts, axis=1)
 
 
-def extract_feature(decoded: Any, spec: Dict) -> Optional[np.ndarray]:
-    """Extract a flat float vector from a decoded message.
-
-    Supported ``spec`` keys:
-
-    * ``topic`` (required): the MCAP topic.
-    * ``field``: for joint states, the per-joint field (``position``,
-      ``velocity`` or ``effort``; default ``position``). For other messages,
-      a dotted attribute path such as ``pose`` or ``data``.
-    * ``joints``: joint names to select, in output order.
-    * ``child_frame`` / ``parent_frame``: select one transform from a TF
-      message, returned as ``[x, y, z, qx, qy, qz, qw]``.
-
-    ``relative_to`` and ``rotation`` are applied after alignment by
-    :func:`fluxvla.datasets.utils.mcap_index.build_episode_index`.
-
-    Returns:
-        The feature vector, or ``None`` if a TF message does not contain the
-        requested transform.
-    """
-    if spec.get('child_frame') is not None:
-        return _tf_vector(decoded, spec['child_frame'],
-                          spec.get('parent_frame'))
-    if hasattr(decoded, 'name') or hasattr(decoded, 'joints'):
-        return _select_joints(decoded,
-                              spec.get('field') or 'position',
-                              spec.get('joints'))
-    field = spec.get('field')
-    if field is None:
-        if hasattr(decoded, 'pose'):
-            field = 'pose'
-        else:
-            raise ValueError(
-                f'Feature on topic {spec["topic"]!r} needs a `field` because '
-                f'message type {type(decoded).__name__} is not a joint '
-                'state, pose or TF message.')
-    value = _get_path(decoded, field)
-    if hasattr(value, 'pose') and not hasattr(value, 'position'):
-        value = value.pose
-    if hasattr(value, 'position') and hasattr(value, 'orientation'):
-        return _pose_vector(value.position, value.orientation)
-    if all(hasattr(value, axis) for axis in ('x', 'y', 'z')):
-        # Vector3 / Point / Quaternion style messages.
-        axes = ('x', 'y', 'z', 'w') if hasattr(value, 'w') else ('x', 'y', 'z')
-        return np.array([getattr(value, axis) for axis in axes],
-                        dtype=np.float64)
-    return np.atleast_1d(np.asarray(value, dtype=np.float64)).reshape(-1)
-
-
-_VIDEO_CODECS = {'h264': 'h264', 'h265': 'hevc', 'hevc': 'hevc'}
-
-
-def _message_bytes(decoded: Any) -> bytes:
-    data = decoded.data
-    if isinstance(data, str):
-        # JSON has no binary type; Foxglove JSON schemas use base64.
-        return base64.b64decode(data)
-    if not isinstance(data, (bytes, bytearray, memoryview)):
-        return bytes(data)
-    return data
-
-
-def video_codec(decoded: Any) -> Optional[str]:
-    """Return the FFmpeg decoder name for a video frame message, if any."""
-    image_format = str(getattr(decoded, 'format', '')).lower()
-    if image_format in _VIDEO_CODECS:
-        return _VIDEO_CODECS[image_format]
-    if image_format in ('vp9', 'av1'):
-        raise ValueError(f'Video format {image_format!r} is not supported; '
-                         'use H.264 or H.265.')
-    return None
-
-
-def _nal_unit_types(data: bytes, codec: str) -> Iterator[int]:
-    start = 0
-    while True:
-        start = data.find(b'\x00\x00\x01', start)
-        if start < 0 or start + 3 >= len(data):
-            return
-        header = data[start + 3]
-        yield header & 0x1F if codec == 'h264' else (header >> 1) & 0x3F
-        start += 3
-
-
-def is_keyframe(decoded: Any, codec: str) -> bool:
-    """Whether an Annex B video frame starts a decodable sequence.
-
-    H.264 IDR slices (type 5) and H.265 IRAP pictures (types 16-23) can be
-    decoded without earlier frames, provided parameter sets are included.
-    """
-    data = bytes(_message_bytes(decoded))
-    for nal_type in _nal_unit_types(data, codec):
-        if codec == 'h264' and nal_type == 5:
+def is_keyframe(data: bytes) -> bool:
+    """Whether an Annex B H.264 access unit contains an IDR slice."""
+    start = data.find(b'\x00\x00\x01')
+    while 0 <= start < len(data) - 3:
+        if data[start + 3] & 0x1F == 5:
             return True
-        if codec == 'hevc' and 16 <= nal_type <= 23:
-            return True
+        start = data.find(b'\x00\x00\x01', start + 3)
     return False
 
 
-def decode_video(messages: Sequence[Any], codec: str) -> np.ndarray:
-    """Decode a keyframe-led run of video messages; return the last frame.
+def _decode_h264(packets: Sequence[bytes]) -> np.ndarray:
+    """Decode a keyframe-led run of access units; return the last frame."""
+    context = av.CodecContext.create('h264', 'r')
+    frames = [
+        frame for packet in packets
+        for frame in context.decode(av.Packet(packet))
+    ]
+    frames.extend(context.decode(None))
+    if not frames:
+        raise ValueError('Failed to decode H.264 frame.')
+    return frames[-1].to_ndarray(format='rgb24').transpose(2, 0, 1)
 
-    Args:
-        messages (Sequence): Decoded video messages in decode order, starting
-            at a keyframe and ending at the requested frame.
-        codec (str): FFmpeg decoder name (``h264`` or ``hevc``).
 
-    Returns:
-        np.ndarray: The last frame as a ``(3, H, W)`` RGB ``uint8`` array.
+def _decode_still(data: bytes, image_format: str) -> np.ndarray:
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f'Failed to decode {image_format!r} image.')
+    return image[..., ::-1].transpose(2, 0, 1)
+
+
+def read_camera_frames(path: str, topics: Sequence[str],
+                       formats: Sequence[str], log_times: Sequence[int],
+                       key_log_times: Sequence[int]) -> List[np.ndarray]:
+    """Read one ``(3, H, W)`` RGB ``uint8`` frame per camera topic.
+
+    Still images (JPEG/PNG) are decoded from the message logged at
+    ``log_time``. H.264 frames are decoded from the keyframe logged at
+    ``key_log_time`` up to ``log_time``. The file is closed on return.
     """
-    import av
-    context = av.CodecContext.create(codec, 'r')
-    frame = None
-    for message in messages:
-        for decoded_frame in context.decode(
-                av.Packet(bytes(_message_bytes(message)))):
-            frame = decoded_frame
-    for decoded_frame in context.decode(None):
-        frame = decoded_frame
-    if frame is None:
-        raise ValueError(f'Failed to decode {codec} video frame.')
-    image = frame.to_ndarray(format='rgb24')
-    return np.ascontiguousarray(image.transpose(2, 0, 1))
-
-
-def decode_image(decoded: Any) -> np.ndarray:
-    """Decode an image message into a ``(3, H, W)`` RGB ``uint8`` array."""
-    data = _message_bytes(decoded)
-    encoding = getattr(decoded, 'encoding', None)
-    if encoding is not None and hasattr(decoded, 'height'):
-        height, width = int(decoded.height), int(decoded.width)
-        array = np.frombuffer(data, dtype=np.uint8)
-        step = int(getattr(decoded, 'step', 0) or 0)
-        if encoding in ('rgb8', 'bgr8'):
-            row = step if step else width * 3
-            image = array.reshape(height, row)[:, :width * 3].reshape(
-                height, width, 3)
-            if encoding == 'bgr8':
-                image = image[..., ::-1]
-        elif encoding in ('mono8', '8UC1'):
-            row = step if step else width
-            gray = array.reshape(height, row)[:, :width]
-            image = np.repeat(gray[..., None], 3, axis=2)
-        else:
-            raise ValueError(f'Unsupported raw image encoding {encoding!r}.')
-    else:
-        image_format = str(getattr(decoded, 'format', '')).lower()
-        if any(
-                codec in image_format
-                for codec in ('h264', 'h265', 'hevc', 'vp9', 'av1')):
-            raise ValueError(
-                f'Image format {image_format!r} is a video stream; decode it '
-                'with `decode_video`.')
-        buffer = np.frombuffer(data, dtype=np.uint8)
-        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValueError('Failed to decode compressed image '
-                             f'(format={image_format!r}).')
-        image = image[..., ::-1]
-    return np.ascontiguousarray(image.transpose(2, 0, 1))
+    images = []
+    with open(path, 'rb') as stream:
+        reader = open_reader(stream)
+        for topic, image_format, log_time, key_log_time in zip(
+                topics, formats, log_times, key_log_times):
+            packets = [
+                decoded.data
+                for _, _, _, decoded in reader.iter_decoded_messages(
+                    topics=[topic],
+                    starting_at=int(key_log_time),
+                    ending_at=int(log_time))
+            ]
+            if not packets:
+                raise KeyError(f'No {topic!r} message at {log_time} in '
+                               f'{path}.')
+            if image_format == 'h264':
+                image = _decode_h264(packets)
+            else:
+                image = _decode_still(packets[-1], image_format)
+            images.append(np.ascontiguousarray(image))
+    return images

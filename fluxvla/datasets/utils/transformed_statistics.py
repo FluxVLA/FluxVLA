@@ -394,7 +394,7 @@ def _build_action_chunks(
     return chunks.astype(np.float32, copy=False)
 
 
-def _stats(values: np.ndarray) -> dict[str, list[float] | int]:
+def array_statistics(values: np.ndarray) -> dict[str, list[float] | int]:
     if values.ndim != 2 or values.shape[0] == 0:
         raise ValueError(
             f'Cannot compute statistics for shape {values.shape}.')
@@ -571,8 +571,8 @@ def compute_statistics(dataset_paths: Sequence[Path],
         action_values.flush()
         result = {
             statistic_name: {
-                'proprio': _stats(state_values),
-                'action': _stats(action_values),
+                'proprio': array_statistics(state_values),
+                'action': array_statistics(action_values),
             }
         }
         # Close the mmap handles before TemporaryDirectory removes the files.

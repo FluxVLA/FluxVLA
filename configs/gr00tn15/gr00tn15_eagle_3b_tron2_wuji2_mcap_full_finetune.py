@@ -16,14 +16,6 @@
 # TRON2 dual 7-DoF arm robot with two 20-joint WUJI hands (see
 # docs/mcap_dataset.md for the expected topics).
 
-_ARMS_AND_HANDS = [
-    '/left_arm_joints', '/right_arm_joints', '/executor_left',
-    '/executor_right'
-]
-_CAMERAS = ['/camera_high', '/camera_left', '/camera_right']
-_IMAGE_MEANS = [[123.515625, 116.04492188, 103.59375]] * 3
-_IMAGE_STDS = [[58.27148438, 57.02636719, 57.27539062]] * 3
-
 model = dict(
     type='LlavaVLA',
     pretrained_name_or_path=  # noqa: E251
@@ -61,17 +53,32 @@ train_dataloader = dict(
             dict(
                 type='McapDataset',
                 data_root_path=['./datasets/tron2_wuji2_mcap'],
-                state_features=_ARMS_AND_HANDS,
-                action_features=[topic + '_cmd' for topic in _ARMS_AND_HANDS],
-                camera_topics=_CAMERAS,
+                state_features=[
+                    '/left_arm_joints', '/right_arm_joints', '/executor_left',
+                    '/executor_right'
+                ],
+                action_features=[
+                    '/left_arm_joints_cmd', '/right_arm_joints_cmd',
+                    '/executor_left_cmd', '/executor_right_cmd'
+                ],
+                camera_topics=[
+                    '/camera_high', '/camera_left', '/camera_right'
+                ],
                 fps=30,
                 max_age_s=0.1,
                 camera_max_age_s=0.1,
                 action_window_size=32,
                 window_start_idx=0,
-                embodiment_id=30,
                 task_map={'declutter_desk': 'declutter the desk'},
                 transforms=[
+                    dict(
+                        type='ProcessMcapInputs',
+                        embodiment_id=30,
+                        mcap_keys=[
+                            'observation.state', 'timestamp', 'actions',
+                            'info', 'stats', 'action_masks'
+                        ],
+                        name_mappings={'observation.state': ['states']}),
                     dict(type='ParquetPrompter'),
                     dict(
                         type='ProcessPromptsWithImage',
@@ -85,8 +92,12 @@ train_dataloader = dict(
                     dict(type='ResizeImages', height=224, width=224),
                     dict(
                         type='NormalizeImages',
-                        means=_IMAGE_MEANS,
-                        stds=_IMAGE_STDS),
+                        means=[[123.515625, 116.04492188, 103.59375],
+                               [123.515625, 116.04492188, 103.59375],
+                               [123.515625, 116.04492188, 103.59375]],
+                        stds=[[58.27148438, 57.02636719, 57.27539062],
+                              [58.27148438, 57.02636719, 57.27539062],
+                              [58.27148438, 57.02636719, 57.27539062]]),
                     dict(
                         type='NormalizeStatesAndActions',
                         state_dim=64,
