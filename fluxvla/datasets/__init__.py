@@ -15,6 +15,8 @@
 from .arm_dataset import *  # noqa: F401, F403
 from .balanced_dataset_wrapper import *  # noqa: F401, F403
 from .dataset_wrapper import *  # noqa: F401, F403
+from .handson_openwam import DenormalizeHandsOnOpenWAM  # noqa: F401
+from .handson_openwam import HandsOnOpenWAMInputs  # noqa: F401
 from .language_chunk_parquet_dataset import *  # noqa: F401, F403
 from .lerobot_subtask_dataset import LeRobotSubtaskDataset  # noqa: F401
 from .llava_format_dataset import LLaVAFormatDataset  # noqa: F401

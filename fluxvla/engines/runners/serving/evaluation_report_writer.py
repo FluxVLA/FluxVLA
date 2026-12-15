@@ -55,7 +55,7 @@ LIBERO_SUITE_TASK_COUNTS = {
     'libero_10': 10,
     'libero_90': 90,
 }
-REPORT_KINDS = frozenset({'libero', 'robocasa', 'robodojo'})
+REPORT_KINDS = frozenset({'libero', 'robocasa', 'robodojo', 'handson'})
 ROBOCASA_GROUP_ORDER = ('Cabinet', 'Drawer', 'Microwave', 'Generalization')
 ROBODOJO_DIMENSION_TASKS = {
     'Generalization': (
@@ -340,7 +340,7 @@ class FluxVLAEvaluationReportWriter:
             ``num_trials_per_task_overrides`` entries replace that default
             for exact task ids. LIBERO additionally requires
             ``task_suite_name``; RoboCasa requires ``task_list``.
-        report_kind: Optional explicit ``libero``, ``robocasa``, or
+        report_kind: Optional ``handson``, ``libero``, ``robocasa``, or
             ``robodojo`` selector.
         logger: Optional ``Callable[[str], None]``. Defaults to Overwatch.
         feishu: Optional mapping with ``sheet_url``, ``app_id``, ``app_secret``
@@ -478,7 +478,7 @@ class FluxVLAEvaluationReportWriter:
                 status = 'running'
             else:
                 status = self._run_end(state, payload)
-                summary_path = self._write_summary_artifacts(state)
+                summary_path = self._write_summary_artifacts(state, payload)
             self._append_event(state, version, event_type, request_id,
                                sequence, payload)
             state.next_sequence += 1
@@ -900,14 +900,17 @@ class FluxVLAEvaluationReportWriter:
             'summary_path': str(summary_path),
         }
 
-    def _write_summary_artifacts(self, state: _RunState) -> Path:
+    def _write_summary_artifacts(self, state: _RunState, end: dict) -> Path:
         if self.report_kind == 'robocasa':
             return self._write_robocasa_summary_artifacts(state)
         if self.report_kind == 'robodojo':
             return self._write_robodojo_summary_artifacts(state)
-        return self._write_libero_summary_artifacts(state)
+        handson = (
+            end.get('metrics', {}).get('handson')
+            if self.report_kind == 'handson' else None)
+        return self._write_task_summary_artifacts(state, handson)
 
-    def _write_libero_summary_artifacts(self, state: _RunState) -> Path:
+    def _write_task_summary_artifacts(self, state: _RunState, handson) -> Path:
         grouped = defaultdict(list)
         for episode in state.episodes:
             grouped[episode['task_index']].append(episode)
@@ -917,6 +920,7 @@ class FluxVLAEvaluationReportWriter:
         status_dir.mkdir(exist_ok=True)
         task_results = {}
         total_successes = 0
+        task_rate_sum = 0.0
         total_trials = 0
         total_time = 0.0
         max_time = 0.0
@@ -967,15 +971,18 @@ class FluxVLAEvaluationReportWriter:
                 manager_suite_dir /
                 f'gpu{self.result_gpu_id}_task{task_index}_results.json',
                 per_task)
-            complete = count == self._episodes_for_task(state, task)
+            planned = self._episodes_for_task(state, task)
+            complete = count == planned
             task_state = 'SUCCESS' if complete else 'PARTIAL'
             (status_dir /
              f'{self.task_suite_name}_task{task_index}.status').write_text(
                  f'{task_state}|{successes}|{count}|{int(start_epoch)}',
                  encoding='utf-8')
-            rate = successes / count * 100
+            denominator = planned if self.report_kind == 'handson' else count
+            rate = successes / denominator
+            task_rate_sum += rate
             task_results[f'{self.task_suite_name}_{task_index}'] = {
-                'success_rate': rate,
+                'success_rate': rate * 100,
                 'duration': duration,
                 'total_episodes': count,
                 'successes': successes,
@@ -992,7 +999,14 @@ class FluxVLAEvaluationReportWriter:
             self._log(f'Time taken: {duration:.2f} seconds')
 
         completed_tasks = len(task_results)
-        success_rate = total_successes / max(total_trials, 1) * 100
+        episode_rate = total_successes / max(total_trials, 1) * 100
+        success_rate = episode_rate
+        if self.report_kind == 'handson':
+            # Older clients send episode events without leaderboard metrics.
+            # Unstarted tasks still have a place in the selected trial plan.
+            success_rate = (
+                handson['overall']['percent'] if handson else round(
+                    100 * (task_rate_sum / len(state.tasks_by_index)), 2))
         average_time = total_time / max(completed_tasks, 1)
         (state.run_dir / 'failed_tasks.txt').write_text('', encoding='utf-8')
         self._write_summary_text(state, completed_tasks, total_trials,
@@ -1020,6 +1034,8 @@ class FluxVLAEvaluationReportWriter:
                 'average_task_time': average_time,
             },
         }
+        if handson:
+            summary['handson'] = handson
         if all_scores:
             score_metrics = {
                 'scored_episodes': len(all_scores),
@@ -1030,7 +1046,9 @@ class FluxVLAEvaluationReportWriter:
         summary_path = state.run_dir / 'summary.json'
         _write_json_atomic(summary_path, summary)
         self._log(f'# episodes completed: {total_trials}')
-        self._log(f'# successes: {total_successes} ({success_rate:.1f}%)')
+        self._log(f'# successes: {total_successes} ({episode_rate:.1f}%)')
+        if self.report_kind == 'handson':
+            self._log(f'# task-macro success rate: {success_rate:.2f}%')
         if all_scores:
             self._log(f'# mean score: '
                       f'{sum(all_scores) / len(all_scores) * 100:.1f}%')
@@ -1560,6 +1578,8 @@ class FluxVLAEvaluationReportWriter:
                             average_time, max_time) -> None:
         cfg = self.eval_config
         task_ids = sorted(state.tasks_by_index)
+        rate_label = ('Task-macro success rate'
+                      if self.report_kind == 'handson' else 'Success rate')
         lines = [
             f'task_suite: {self.task_suite_name}',
             f'model_family: {self.model_family}',
@@ -1586,7 +1606,7 @@ class FluxVLAEvaluationReportWriter:
             f"rollout_dir: {_cfg_get(cfg, 'rollout_dir', None)}",
             f"base_seed: {state.start['base_seed']}",
             f'# successes: {total_successes} / {total_trials} '
-            f'({success_rate:.1f}%)',
+            f'({100 * total_successes / max(total_trials, 1):.1f}%)',
             '',
             '=== Evaluation Results Summary ===',
             '',
@@ -1594,7 +1614,7 @@ class FluxVLAEvaluationReportWriter:
             f'- Tasks completed: {completed_tasks}',
             f'- Total attempts: {total_trials}',
             f'- Successful attempts: {total_successes}',
-            f'- Success rate: {success_rate:.2f}%',
+            f'- {rate_label}: {success_rate:.2f}%',
             f'- Total time: {_format_duration(total_time)}',
             f'- Average time per task: {_format_duration(average_time)}',
             f'- Longest task time: {_format_duration(max_time)}',
