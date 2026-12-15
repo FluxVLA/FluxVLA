@@ -61,9 +61,6 @@ dataset=dict(
     ])
 ```
 
-A complete GR00T N1.5 example is
-[`configs/gr00tn15/gr00tn15_eagle_3b_tron2_wuji2_mcap_full_finetune.py`](../configs/gr00tn15/gr00tn15_eagle_3b_tron2_wuji2_mcap_full_finetune.py).
-
 `McapDataset` returns `observation.state`, `actions`, `action_masks`,
 `timestamp`, `task_description`, `info` and `stats`. `ProcessMcapInputs`
 copies `mcap_keys` (renamed through `name_mappings`), reads one frame per

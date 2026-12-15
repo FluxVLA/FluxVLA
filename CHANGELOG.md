@@ -15,7 +15,7 @@ the latest tag, together with this changelog's documentation additions.
 ### Added
 
 - `McapDataset` and `ProcessMcapInputs` for training directly from ROS 2 MCAP
-  recordings, with a GR00T N1.5 example config. See `docs/mcap_dataset.md`.
+  recordings. See `docs/mcap_dataset.md`.
 - FluxVLA technical report.
 - Deterministic CPU unit tests for language and vision backbones, VLA policies,
   action heads, projectors, and KV caches.
