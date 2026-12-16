@@ -109,6 +109,16 @@ def _extract_stitch(
 
 
 class TrajectoryPostprocessor:
+    """Preserve the input time grid while processing joint columns.
+
+    Tracking returns the original number of points. Ruckig settle may add
+    native samples at the same dt. For extra samples, ``settle_tail_values``
+    must map every non-joint column to a finite constant or ``'hold'``.
+    For example, an ALOHA action with base columns can use
+    ``{6: 'hold', 13: 'hold', 14: 0.0, 15: 0.0}``. Execute the full settle
+    trajectory without a horizon cutoff when final-target arrival is needed.
+    Arrival still depends on the configured settle step budget.
+    """
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         self.config = config or {}
@@ -133,10 +143,21 @@ class TrajectoryPostprocessor:
         dof_array = np.array(dof_indices, dtype=np.int64)
 
         full_targets = traj.positions[:, dof_array].copy()
+        if len(full_targets) == 0:
+            raise ValueError('trajectory must contain at least one point')
         num_stitch = int(self.config.get('num_stitch', 0))
         S, stitch_pos, stitch_vel, stitch_acc = _extract_stitch(
             prev_traj, traj.t0, traj.dt, num_stitch, dof_array,
             len(full_targets))
+
+        if S == len(full_targets):
+            traj.positions = traj.positions.copy()
+            traj.velocities = np.full_like(traj.positions, np.nan)
+            traj.accelerations = np.full_like(traj.positions, np.nan)
+            traj.positions[:, dof_array] = stitch_pos
+            traj.velocities[:, dof_array] = stitch_vel
+            traj.accelerations[:, dof_array] = stitch_acc
+            return traj
 
         # ── Init state (at stitch boundary if S>0, else at traj.t0) ───────
         ref_t0 = traj.t0 + S * traj.dt if S > 0 else traj.t0
@@ -199,12 +220,35 @@ class TrajectoryPostprocessor:
                 max_jerk=max_jerk,
                 max_settle_steps=0 if self._mode == 'tracking' else
                 self.config.get('max_settle_steps', 15),
-                resample_settle=self.config.get('resample_settle', True),
+                resample_settle=self.config.get('resample_settle', False),
             )
 
         # ── Assemble: bridge (rule-based) + solver output ─────────────────
         N = len(traj.positions)
         traj.positions = traj.positions.copy()
+        extra = S + len(pos_dof) - N
+        if extra > 0:
+            # Settle adds time, not faster samples. Non-joint actions need
+            # an explicit extension: e.g. hold a gripper, zero base speed.
+            tail_values = self.config.get('settle_tail_values', {})
+            tail = np.empty((extra, traj.positions.shape[1]),
+                            dtype=pos_dof.dtype)
+            for col in range(traj.positions.shape[1]):
+                if col in dof_array:
+                    continue
+                value = tail_values.get(col, tail_values.get(str(col)))
+                if value is None:
+                    raise ValueError(
+                        f'settle_tail_values must specify non-joint column '
+                        f'{col}: a finite value or "hold"')
+                if isinstance(value, str) and value == 'hold':
+                    value = traj.positions[-1, col]
+                value = float(value)
+                if not np.isfinite(value):
+                    raise ValueError('settle_tail_values must be finite')
+                tail[:, col] = value
+            traj.positions = np.concatenate([traj.positions, tail])
+            N = len(traj.positions)
         traj.velocities = np.full_like(traj.positions, np.nan)
         traj.accelerations = np.full_like(traj.positions, np.nan)
 

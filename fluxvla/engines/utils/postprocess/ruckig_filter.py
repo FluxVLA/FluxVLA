@@ -54,7 +54,7 @@ def ruckig_filter(
     max_acceleration: Union[float, Sequence[float]] = 10.0,
     max_jerk: Union[float, Sequence[float]] = 20.0,
     max_settle_steps: int = 0,
-    resample_settle: bool = True,
+    resample_settle: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Filter a trajectory through Ruckig to enforce jerk constraints.
 
@@ -72,13 +72,18 @@ def ruckig_filter(
         max_settle_steps: Maximum extra steps after the last target to
             continue converging toward the final position at rest.
             0 (default) means no extra steps.
-        resample_settle: If True (default), resample extra settle points
-            back to ``n_targets`` length.  If False, keep all settle
-            steps at their original resolution.
+        resample_settle: Keep False to preserve extra settle points at
+            the original dt. True is accepted only when no extra points
+            are produced; compressing a longer trajectory breaks limits.
     """
     if Ruckig is None:
         raise ImportError(
             'ruckig package is required. Install with: pip install ruckig')
+
+    if targets.ndim != 2 or not targets.shape[0] or not targets.shape[1]:
+        raise ValueError('targets must be a nonempty [N, dof] array')
+    if not np.isfinite(dt) or dt <= 0:
+        raise ValueError('dt must be finite and positive')
 
     n_dof = targets.shape[1]
 
@@ -125,33 +130,22 @@ def ruckig_filter(
         inp.target_acceleration = [0.0] * n_dof
         for _ in range(max_settle_steps):
             result = otg.update(inp, out)
-            if result == Result.Finished:
-                break
             pos_list.append(list(out.new_position))
             vel_list.append(list(out.new_velocity))
             acc_list.append(list(out.new_acceleration))
             out.pass_to_input(inp)
+            if result == Result.Finished:
+                break
 
     positions = np.array(pos_list)
     velocities = np.array(vel_list)
     accelerations = np.array(acc_list)
 
-    # Resample extra settle points back to original length.
-    # The settle trajectory covers (n_total-1)·dt seconds; the output must
-    # have n_targets points at dt spacing.  Resampling therefore compacts
-    # time by factor c, which scales v by c and a by c².
+    # Native samples retain the velocity/acceleration/jerk time grid.
     if resample_settle and len(positions) > n_targets:
-        n_total = len(positions)
-        c = (n_total - 1) / max(n_targets - 1, 1)
-        src_idx = np.linspace(0, n_total - 1, n_targets)
-        lo = np.floor(src_idx).astype(int)
-        hi = np.minimum(lo + 1, n_total - 1)
-        alpha = (src_idx - lo)[:, np.newaxis]
-        positions = positions[lo] + alpha * (positions[hi] - positions[lo])
-        velocities = c * (
-            velocities[lo] + alpha * (velocities[hi] - velocities[lo]))
-        accelerations = c * c * (
-            accelerations[lo] + alpha *
-            (accelerations[hi] - accelerations[lo]))
+        raise ValueError(
+            'Cannot resample extra settle points at unchanged dt. '
+            'Use resample_settle=False and retain the full '
+            'trajectory, or use tracking with a fixed horizon.')
 
     return positions, velocities, accelerations
