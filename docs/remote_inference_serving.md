@@ -263,3 +263,37 @@ Client (robot)                    Server (GPU)
      |  decode action                  |
      |  execute on robot               |
 ```
+
+## HandsOn OpenWAM
+
+The HandsOn OpenWAM-E2 70k checkpoint is published as FluxVLA-WAM.
+The [FluxVLA config](../configs/openwam/handson_inference.py) defines its
+Wan video and action experts, mutual attention and ten-step denoising schedule.
+The standard ZMQ runner takes three RGB views, an instruction and a left-first
+camera-frame EEF58 state. It applies the checkpoint's normalization and
+returns 32 absolute camera-frame EEF58 actions. The HandsOn client in
+FluxThemis converts these to right-first world EEF52 and executes the first 16.
+
+For HandsOn, `overall.average_success_rate` in the service's `summary.json`
+is the unweighted mean of the selected tasks' success rates, in percent.
+Each task's denominator is its planned trial count, including missing trials. The
+`handson.suites` entries carry the official Core and Transfer breakdown from
+FluxThemis.
+
+Download the E2 weights and statistics together. Set `FLUXVLA_WAM_TOKENIZER`
+to the UMT5 `spiece.model` file. Deployments that already set
+`OPENWAM_FOUNDATION_DIR` can reuse its `tokenizer/google/umt5-xxl/spiece.model`.
+
+```bash
+hf download google/umt5-xxl spiece.model --local-dir checkpoints/umt5-xxl
+hf download limxdynamics/FluxVLAEngine \
+    --include 'fluxvla_wam_handson_70k/*' --local-dir checkpoints
+export FLUXVLA_WAM_DIR="$PWD/checkpoints/fluxvla_wam_handson_70k"
+export FLUXVLA_WAM_TOKENIZER="$PWD/checkpoints/umt5-xxl/spiece.model"
+NPROC_PER_NODE=1 bash scripts/distributed_zmq_server.sh \
+    --config configs/openwam/handson_inference.py
+```
+
+[HandsOn benchmark](https://github.com/TsinghuaC3I/HandsOn) ·
+[FluxThemis simulator integration](https://github.com/FluxVLA/FluxThemis/pull/13) ·
+[Evaluated FluxVLA-WAM 70k checkpoint](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/ea655b11df3a7078c9d36a156998ba6342c86a86/fluxvla_wam_handson_70k)

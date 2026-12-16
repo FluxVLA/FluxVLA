@@ -20,14 +20,13 @@ import os
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import imageio
 import numpy as np
 import torch
 import torch.distributed as dist
 import tqdm
-from safetensors.torch import load_file
 
 from fluxvla.engines.utils import initialize_overwatch
 from fluxvla.engines.utils.torch_utils import set_seed_everywhere
@@ -50,7 +49,7 @@ class RobocasaEvalRunner(BaseEvalRunner):
         dataset: Evaluation dataset config.
         denormalize_action: Action denormalization transform config.
         requires_dataset_stats: Whether missing dataset statistics should fail
-            runner construction. Disable this for policies that directly emit
+            evaluation setup. Disable this for policies that directly emit
             native RoboCasa actions.
         model_build_device: Optional device passed to the eval model config
             before construction. API-hosted policies can use ``cpu``.
@@ -85,7 +84,11 @@ class RobocasaEvalRunner(BaseEvalRunner):
             result files are mirrored to
             ``<result_output_dir>/robocasa/gpu{gpu_id}_task{task_id}_results.json``.
         result_gpu_id: GPU id written to mirrored result filenames.
+        predictor: Externally assembled inference runtime, which
+            preserves direct dataset -> VLA -> denormalization evaluation.
     """
+
+    inference_backend = 'robocasa'
 
     def __init__(self,
                  cfg: Dict,
@@ -121,116 +124,10 @@ class RobocasaEvalRunner(BaseEvalRunner):
                  result_output_dir: Optional[str] = None,
                  result_gpu_id: Optional[int] = None,
                  **kwargs):
-        from fluxvla.engines import (build_dataset_from_cfg,
-                                     build_transform_from_cfg,
-                                     build_vla_from_cfg)
-
+        super().__init__(**kwargs)
         self.set_common_eval_attrs(cfg, seed, ckpt_path, model_family,
                                    mixed_precision_dtype,
                                    enable_mixed_precision_training)
-        if (model_build_device is not None
-                and str(model_build_device).startswith('cuda')
-                and torch.cuda.is_available()):
-            torch.cuda.set_device(self.device_id)
-
-        # Build model.
-        model_cfg = self.prepare_eval_model_cfg(
-            cfg,
-            model_build_device=model_build_device,
-            model_build_dtype=model_build_dtype)
-        self.vla = build_vla_from_cfg(model_cfg).eval()
-
-        # Load checkpoint weights.
-        if ckpt_path is not None:
-            assert Path(ckpt_path).exists(), \
-                f'Checkpoint not found: {ckpt_path}'
-
-            # Support checkpoint directories, single safetensors, and .pt
-            # files.
-            if os.path.isdir(ckpt_path):
-                # Directory path: merge all sharded safetensors files.
-                overwatch.info(
-                    f'Loading checkpoint from directory: {ckpt_path}')
-                state_dict = dict()
-                safetensors_files = sorted([
-                    f for f in os.listdir(ckpt_path)
-                    if f.endswith('.safetensors') and f.startswith('model-')
-                ])
-                if not safetensors_files:
-                    raise FileNotFoundError(
-                        f'No model-*.safetensors files found in {ckpt_path}')
-                for file in safetensors_files:
-                    file_path = os.path.join(ckpt_path, file)
-                    overwatch.info(f'  Loading {file}...')
-                    state_dict.update(load_file(file_path, device='cpu'))
-                overwatch.info(
-                    f'Loaded {len(safetensors_files)} safetensors files')
-            elif ckpt_path.endswith('.safetensors'):
-                # Single safetensors file.
-                state_dict = load_file(ckpt_path, device='cpu')
-            else:
-                # PyTorch checkpoint.
-                checkpoint = torch.load(ckpt_path, map_location='cpu')
-                state_dict = checkpoint.get('model', checkpoint)
-
-            # Apply name_mapping only when the checkpoint uses source prefixes.
-            # This is needed for official checkpoints such as GR00T-N1.5-3B.
-            # name_mapping is usually defined in cfg.model, not
-            # cfg.inference_model.
-            #
-            # Detection rules:
-            # - official GR00T-N1.5-3B uses source prefixes and needs mapping
-            # - FluxVLA-trained checkpoints already use model-native prefixes
-            # This keeps PI0.5, LIBERO, and fine-tuned GR00T paths compatible.
-            checkpoint_model_cfg = (
-                cfg.model if hasattr(cfg, 'model') else cfg.inference_model)
-            if ('name_mapping' in checkpoint_model_cfg
-                    and checkpoint_model_cfg['name_mapping']):
-                # model_cfg.name_mapping keys are model-native prefixes, while
-                # values are external checkpoint source prefixes. Fine-tuned
-                # checkpoints are already native and must not be remapped.
-                def _has_prefix(key: str, prefix: str) -> bool:
-                    return key == prefix or key.startswith(f'{prefix}.')
-
-                model_prefixes = list(
-                    checkpoint_model_cfg['name_mapping'].keys())
-                ckpt_prefixes = list(
-                    checkpoint_model_cfg['name_mapping'].values())
-                has_native_keys = any(
-                    any(_has_prefix(k, p) for k in state_dict.keys())
-                    for p in model_prefixes)
-                needs_mapping = any(
-                    any(_has_prefix(k, p) for k in state_dict.keys())
-                    for p in ckpt_prefixes) and not has_native_keys
-
-                if needs_mapping:
-                    overwatch.info(
-                        'Detected checkpoint with external key format, '
-                        'applying name_mapping...')
-                    mapped_state_dict = {}
-                    for model_key, ckpt_key in \
-                            checkpoint_model_cfg['name_mapping'].items():
-                        for k, v in state_dict.items():
-                            if _has_prefix(k, ckpt_key):
-                                new_key = model_key + k[len(ckpt_key):]
-                                mapped_state_dict[new_key] = v
-                    state_dict = mapped_state_dict
-                    overwatch.info(
-                        f'Applied name_mapping: {len(state_dict)} keys after '
-                        f'mapping')
-                else:
-                    overwatch.info('Checkpoint already in native format, '
-                                   'skipping name_mapping')
-
-            # Handle shared tensors (e.g., embed_tokens and lm_head in GR00T)
-            from fluxvla.engines.utils.checkpoint_utils import \
-                handle_shared_tensors
-            state_dict = handle_shared_tensors(state_dict,
-                                               self.vla.state_dict(),
-                                               overwatch)
-
-            self.vla.load_state_dict(state_dict, strict=True)
-
         self.output_dir = (
             str(Path(output_dir).expanduser().resolve())
             if output_dir is not None else None)
@@ -240,75 +137,9 @@ class RobocasaEvalRunner(BaseEvalRunner):
         self.model_build_device = model_build_device
         self.model_build_dtype = self._resolve_model_build_dtype(
             model_build_dtype)
-        work_dir = (
-            Path(self.ckpt_path).resolve().parent.parent
-            if self.ckpt_path is not None else None)
-
-        # Statistics can come from an explicit path, a default file, or groups.
-        if norm_stats_path is not None and self.grouped_norm_stats:
-            raise ValueError('norm_stats_path cannot be used together with '
-                             'grouped_norm_stats')
-
-        if self.grouped_norm_stats:
-            assert work_dir is not None, (
-                'grouped_norm_stats requires a checkpoint-relative work '
-                'directory.')
-            assert len(self.norm_stats_group_names) == len(task_list), (
-                'norm_stats_group_names must have the same length as '
-                'task_list')
-            self._stats_full_by_group: Dict[str, dict] = {}
-            self._denorm_by_group: Dict[str, Any] = {}
-            for g in sorted(set(self.norm_stats_group_names)):
-                gpath = work_dir / f'dataset_statistics_{g}.json'
-                assert gpath.is_file(), (
-                    f'[grouped_norm_stats] missing {gpath}. Grouped training '
-                    f'should create it via save_grouped_dataset_statistics')
-                with open(gpath, 'r', encoding='utf-8') as f:
-                    self._stats_full_by_group[g] = json.load(f)
-                assert unnorm_key in self._stats_full_by_group[g], (
-                    f'{gpath} does not contain unnorm_key={unnorm_key!r}')
-            for g in self._stats_full_by_group:
-                da_cfg = copy.deepcopy(denormalize_action)
-                da_cfg['norm_stats'] = self._stats_full_by_group[g]
-                self._denorm_by_group[g] = build_transform_from_cfg(da_cfg)
-            first_g = self.norm_stats_group_names[0]
-            data_stat_path = str(work_dir /
-                                 f'dataset_statistics_{first_g}.json')
-            dataset['norm_stats'] = data_stat_path
-            dataset['unnorm_key'] = unnorm_key
-            self.dataset = build_dataset_from_cfg(dataset)
-            self.denormalize_action = self._denorm_by_group[first_g]
-        else:
-            data_stat_path = (
-                str(Path(norm_stats_path).expanduser().resolve())
-                if norm_stats_path is not None else
-                os.path.join(work_dir, 'dataset_statistics.json')
-                if work_dir is not None else None)
-            if self.requires_dataset_stats:
-                assert data_stat_path is not None, (
-                    'norm_stats_path or ckpt_path is required for this '
-                    'RoboCasa evaluation config.')
-            if data_stat_path is not None:
-                assert os.path.exists(data_stat_path), \
-                    f'dataset_statistics.json not found at {data_stat_path}'
-            denormalize_action['norm_stats'] = data_stat_path
-            dataset['norm_stats'] = data_stat_path
-            dataset['unnorm_key'] = unnorm_key
-            self.dataset = build_dataset_from_cfg(dataset)
-            self.denormalize_action = build_transform_from_cfg(
-                denormalize_action)
-
-        if model_family == 'groot' and hasattr(self.dataset, 'transforms'):
-            transform_names = [
-                t.__class__.__name__ for t in self.dataset.transforms
-            ]
-            if 'PreparePromptWithState' in transform_names:
-                raise RuntimeError(
-                    'GR00T RoboCasa eval must not use PreparePromptWithState. '
-                    'That is the PI0.5 text-state prompt and will make this '
-                    f'evaluation invalid. Current transforms: '
-                    f'{transform_names}')
-
+        self.dataset_cfg = copy.deepcopy(dataset)
+        self.denormalize_action_cfg = copy.deepcopy(denormalize_action)
+        self.norm_stats_path = norm_stats_path
         self.eval_chunk_size = int(eval_chunk_size)
         if self.eval_chunk_size <= 0:
             raise ValueError('eval_chunk_size must be positive, got '
@@ -336,16 +167,6 @@ class RobocasaEvalRunner(BaseEvalRunner):
         self.result_gpu_id = (
             self.device_id if result_gpu_id is None else int(result_gpu_id))
 
-        # Attach norm_stats to the model for heads that consume them.
-        if self.grouped_norm_stats:
-            first_g = self.norm_stats_group_names[0]
-            self.vla.norm_stats = self._stats_full_by_group[first_g]
-        elif data_stat_path is not None and os.path.isfile(data_stat_path):
-            with open(data_stat_path, 'r') as f:
-                self.vla.norm_stats = json.load(f)
-
-        self._active_denorm = self.denormalize_action
-
     @staticmethod
     def _normalize_seed(seed: int) -> int:
         return int(seed) % np.iinfo(np.uint32).max
@@ -355,30 +176,6 @@ class RobocasaEvalRunner(BaseEvalRunner):
         if isinstance(value, str):
             return value.strip().lower() in ('1', 'true', 'yes', 'y', 'on')
         return bool(value)
-
-    def _get_action_stats_horizon(self) -> Optional[int]:
-        getter = getattr(self._active_denorm, 'get_action_stats_horizon', None)
-        return getter() if callable(getter) else None
-
-    @staticmethod
-    def _validate_action_horizons(eval_chunk_size: int,
-                                  model_output_horizon: int,
-                                  action_stats_horizon: Optional[int]) -> None:
-        if eval_chunk_size > model_output_horizon:
-            raise ValueError(
-                f'eval_chunk_size={eval_chunk_size} exceeds model output '
-                f'horizon={model_output_horizon}. Regenerating action '
-                'statistics alone cannot make the model produce additional '
-                'actions. Reduce eval_chunk_size, or increase the model '
-                'action_horizon and retrain/adapt the checkpoint.')
-        if (action_stats_horizon is not None
-                and eval_chunk_size > action_stats_horizon):
-            raise ValueError(
-                f'eval_chunk_size={eval_chunk_size} exceeds action '
-                f'statistics horizon={action_stats_horizon}, while model '
-                f'output horizon={model_output_horizon} is sufficient. '
-                'Regenerate horizon-dependent action statistics with at least '
-                f'{eval_chunk_size} rows before executing this chunk.')
 
     @staticmethod
     def _validate_action_keys(
@@ -451,41 +248,16 @@ class RobocasaEvalRunner(BaseEvalRunner):
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
 
-    @staticmethod
-    def _seed_torch(seed: int) -> None:
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-
     def run_setup(self):
-        """Initialize model placement and state."""
-        set_seed_everywhere(self.seed)
-        # Keep CUDA collectives rank-local even when the API-backed model is
-        # intentionally built and executed on CPU.
+        """Prepare the device, then create the inference runtime once."""
+        if getattr(self, '_eval_setup_done', False):
+            return
+        # Collectives remain rank-local even for API models on CPU.
         if torch.cuda.is_available():
             torch.cuda.set_device(self.device_id)
-        self.vla.eval()
-        self.vla.freeze_vision_backbone = True
-        self.vla.freeze_llm_backbone = True
-        self.vla.freeze_projector = True
-        self.vla.freeze_vlm_backbone = True
-        if self.model_build_device == 'cpu':
-            self.vla.to(device='cpu')
-            return
-
-        # Preserve the historical checkpoint-evaluation behavior unless the
-        # config explicitly requests a construction-time device or dtype.
-        # ``enable_mixed_precision_training`` controls autocast below; it must
-        # not implicitly cast every model parameter to BF16 because some
-        # policies intentionally keep selected flow modules in FP32.
-        if self.model_build_device is None and self.model_build_dtype is None:
-            self.vla.cuda(self.device_id)
-            return
-
-        target_device = self.model_build_device or self.device_id
-        to_kwargs = dict(device=target_device)
-        if self.model_build_dtype is not None:
-            to_kwargs['dtype'] = self.model_build_dtype
-        self.vla.to(**to_kwargs)
+        self.setup_eval_runtime()
+        # Preserve the post-construction RNG state of legacy evaluation.
+        set_seed_everywhere(self.seed)
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
@@ -808,6 +580,7 @@ class RobocasaEvalRunner(BaseEvalRunner):
 
     def run(self):
         """Run the RoboCasa evaluation loop."""
+        predictor = self.require_predictor()
         import gymnasium as gym
 
         from fluxvla.engines.utils.eval_utils import check_robosuite_runtime
@@ -912,19 +685,6 @@ class RobocasaEvalRunner(BaseEvalRunner):
                     obs, info = env.reset()
                 log_file.write(f'Episode seed: {episode_seed}\n')
 
-                # In grouped mode, switch stats, denormalizer, and
-                # vla.norm_stats per task.
-                if self.grouped_norm_stats:
-                    gname = self.norm_stats_group_names[task_id]
-                    self.dataset.set_active_stats_blob(
-                        self._stats_full_by_group[gname][self.unnorm_key])
-                    self._active_denorm = self._denorm_by_group[gname]
-                    self.vla.norm_stats = self._stats_full_by_group[gname]
-                else:
-                    if hasattr(self.dataset, 'set_active_stats_blob'):
-                        self.dataset.set_active_stats_blob(None)
-                    self._active_denorm = self.denormalize_action
-
                 # Keep the task description identical to the training text from
                 # tasks.jsonl. Do not split prefixes such as
                 # "unlocked_waist: ..."; otherwise the prompt distribution
@@ -932,6 +692,7 @@ class RobocasaEvalRunner(BaseEvalRunner):
                 task_desc = obs.get('annotation.human.coarse_action', '')
                 overwatch.info(f'Task desc: {task_desc}')
                 log_file.write(f'Task desc: {task_desc}\n')
+                predictor.reset(task_desc, task_index=task_id)
 
                 # Evaluation loop.
                 success = False
@@ -942,118 +703,38 @@ class RobocasaEvalRunner(BaseEvalRunner):
                         replay_images.append(frame)
                 t = 0
                 episode_start = time.time()
-                record_observation = getattr(self.dataset,
-                                             'record_observation', None)
-                if record_observation is not None:
-                    record_observation(obs, t)
+                predictor.observe(obs, t)
 
                 while t < self.max_episode_steps:
-                    # Build input dict for the dataset transform pipeline.
-                    obs['task_description'] = task_desc
-                    obs['is_new_episode'] = (t == 0)
-                    batch, _ = self.dataset(obs)
-                    debug_info = getattr(self.dataset, 'last_debug', {})
+                    try:
+                        output = predictor.predict_action(
+                            obs,
+                            t,
+                            environment=env,
+                            policy_seed=(self._action_seed(local_id, t)
+                                         if self.deterministic_action_sampling
+                                         else None))
+                    except Exception:
+                        env.close()
+                        log_file.close()
+                        raise
+                    if output.metadata or output.status != 'ready':
+                        message = 'Policy: ' + json.dumps(
+                            output.event(), ensure_ascii=False)
+                        overwatch.info(message)
+                        log_file.write(message + '\n')
                     if t == 0:
-                        state_arr = (
-                            batch['states'].detach().float().cpu().numpy()
-                            if 'states' in batch else None)
-                        prompt_preview = (
-                            debug_info.get('text') or debug_info.get('prompt')
-                            or '')
-                        overwatch.info(
-                            f'Prompt preview: {prompt_preview[:240]}')
-                        log_file.write(
-                            f'Prompt preview: {prompt_preview[:240]}\n')
-                        if state_arr is not None:
-                            state_min = format(state_arr.min(), '.6g')
-                            state_max = format(state_arr.max(), '.6g')
-                            overwatch.info(f'State range: min={state_min}, '
-                                           f'max={state_max}')
-                            log_file.write(f'State range: min={state_min}, '
-                                           f'max={state_max}\n')
-                    batch['unnorm_key'] = self.unnorm_key
+                        for message in output.diagnostics:
+                            overwatch.info(message)
+                            log_file.write(message + '\n')
+                    if output.status != 'ready':
+                        # Expected stops still produce failure artifacts.
+                        # Only environment feedback can mark a success.
+                        break
 
-                    # Model inference.
-                    if self.deterministic_action_sampling:
-                        self._seed_torch(self._action_seed(local_id, t))
-                    with torch.autocast(
-                            'cuda',
-                            dtype=self.mixed_precision_dtype,
-                            enabled=(self.enable_mixed_precision_training
-                                     and self.model_build_device != 'cpu')):
-                        with torch.no_grad():
-                            actions = self.vla.predict_action(**batch)
-
-                    # actions shape: (1, model_horizon, action_dim)
-                    if actions.ndim == 3:
-                        if actions.shape[0] != 1:
-                            raise ValueError(
-                                'RoboCasa evaluation requires action batch '
-                                f'size 1, got shape {tuple(actions.shape)}.')
-                        model_output_horizon = int(actions.shape[1])
-                    elif actions.ndim == 2:
-                        if actions.shape[0] != 1:
-                            raise ValueError(
-                                'RoboCasa single-action output requires batch '
-                                f'size 1, got shape {tuple(actions.shape)}.')
-                        model_output_horizon = 1
-                    else:
-                        raise ValueError(
-                            'Expected predicted actions with shape [1, T, D] '
-                            f'or [1, D], got {tuple(actions.shape)}.')
-
-                    action_stats_horizon = self._get_action_stats_horizon()
-                    self._validate_action_horizons(
-                        self.eval_chunk_size,
-                        model_output_horizon,
-                        action_stats_horizon,
-                    )
-                    # (1, H, D) or (1, D) -> (H, D), float32 NumPy.
-                    if actions.ndim == 3:
-                        actions = actions[0, :self.eval_chunk_size, :]
-                    else:
-                        actions = actions[0, None, :]
-                    actions = actions.detach().float().cpu().numpy()
-
-                    if t == 0:
-                        action_min = format(actions.min(), '.6g')
-                        action_max = format(actions.max(), '.6g')
-                        action_mean = format(actions.mean(), '.6g')
-                        overwatch.info(f'Normalized action chunk: '
-                                       f'min={action_min}, '
-                                       f'max={action_max}, '
-                                       f'mean={action_mean}')
-                        log_file.write(f'Normalized action chunk: '
-                                       f'min={action_min}, '
-                                       f'max={action_max}, '
-                                       f'mean={action_mean}\n')
-
-                    raw_state = getattr(self.dataset, 'last_raw_state', None)
-
-                    # Execute one action chunk. Horizon-dependent statistics
-                    # are indexed relative to this newly predicted chunk.
-                    for chunk_index, action in enumerate(actions):
-                        denorm_input = dict(
-                            action=action,
-                            action_horizon_index=chunk_index,
-                            task_suite_name=self.unnorm_key,
-                        )
-                        if raw_state is not None:
-                            # Every delta in the chunk is relative to the same
-                            # state snapshot used for this policy prediction.
-                            denorm_input['state'] = raw_state
-                        action_denormed = self._active_denorm(denorm_input)
-
-                        if t == 0:
-                            denorm_min = format(action_denormed.min(), '.6g')
-                            denorm_max = format(action_denormed.max(), '.6g')
-                            overwatch.info(f'Denorm action: '
-                                           f'min={denorm_min}, '
-                                           f'max={denorm_max}')
-                            log_file.write(f'Denorm action: '
-                                           f'min={denorm_min}, '
-                                           f'max={denorm_max}\n')
-
+                    # Native commands: do not denormalize a second time.
+                    chunk_start = t
+                    for action_denormed in output.actions:
                         # Split 29D action into RoboCasa's dict action format.
                         action_dict = {}
                         for key, (start, end) in self.action_keys.items():
@@ -1075,14 +756,16 @@ class RobocasaEvalRunner(BaseEvalRunner):
                                 replay_images.append(frame)
 
                         t += 1
-                        if record_observation is not None:
-                            record_observation(obs, t)
+                        predictor.observe(obs, t)
                         if info.get('success', False):
                             success = True
                             break
                         if terminated or truncated:
                             break
+                        if t >= self.max_episode_steps:
+                            break
 
+                    predictor.acknowledge(t - chunk_start)
                     if success or terminated or truncated:
                         break
 

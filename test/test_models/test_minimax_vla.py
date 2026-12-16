@@ -700,6 +700,8 @@ def test_libero_runner_finishes_failed_episode_and_runs_next(
     runner_cfg = cfg.eval.copy()
     runner_cfg.cfg, runner_cfg.ckpt_path = cfg, None
     runner = build_runner_from_cfg(runner_cfg)
+    assert runner.vla is None
+    runner.run_setup()
     monkeypatch.setenv(runner.vla.api_key_env, 'test-key')
     missing = {'content': [], 'stop_reason': 'end_turn'}
     transport = FakeTransport([

@@ -59,14 +59,15 @@ def test_robotwin_setup_binds_rank_cuda_device(tmp_path, monkeypatch):
     eval_script.touch()
 
     selected_devices = []
-    policy_args = []
+    runtime_devices = []
     monkeypatch.setattr(robotwin_eval_runner, 'set_seed_everywhere',
                         lambda _: None)
     monkeypatch.setattr(robotwin_eval_runner.torch.cuda, 'is_available',
                         lambda: True)
     monkeypatch.setattr(robotwin_eval_runner.torch.cuda, 'set_device',
                         selected_devices.append)
-    monkeypatch.setattr(robotwin_eval_runner, 'get_model', policy_args.append)
+    monkeypatch.setattr(runner, 'setup_eval_runtime',
+                        lambda: runtime_devices.append(runner.device_id))
     monkeypatch.setattr(runner, '_log_rank', lambda _: None)
     monkeypatch.setattr(runner, '_load_task_progress', lambda: {})
     monkeypatch.setattr(runner, '_write_summary_json', lambda _: None)
@@ -77,4 +78,4 @@ def test_robotwin_setup_binds_rank_cuda_device(tmp_path, monkeypatch):
     runner.run_setup()
 
     assert selected_devices == [1]
-    assert policy_args == [dict(device='cuda:1')]
+    assert runtime_devices == [1]
