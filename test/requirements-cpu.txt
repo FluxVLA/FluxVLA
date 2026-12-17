@@ -16,6 +16,9 @@ imageio==2.37.3
 # Planner serving units exercise the real wire protocol without a simulator.
 msgpack==1.2.1
 pyzmq==27.1.0
+# MCAP dataset units read and write ROS 2 encoded recordings.
+mcap==1.7.0
+mcap-ros2-support==0.7.0
 # Exercise native video decoding and PaliGemma/TextVQA preprocessing in CI.
 av==14.2.0
 sentencepiece==0.1.99

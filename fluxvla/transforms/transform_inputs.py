@@ -21,6 +21,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from fluxvla.datasets.utils.mcap_io import read_camera_frames
 from fluxvla.datasets.utils.video_decode import (build_lerobot_video_path,
                                                  decode_video_frames)
 from fluxvla.engines import TRANSFORMS
@@ -216,6 +217,56 @@ class ProcessParquetInputs():
         for i, frame in enumerate(container.decode(video=0)):
             if i == frame_idx:
                 return frame.to_ndarray(format='rgb24')
+
+
+@TRANSFORMS.register_module()
+class ProcessMcapInputs:
+    """Build model inputs from :class:`McapDataset` samples.
+
+    The MCAP counterpart of :class:`ProcessParquetInputs`: copies
+    ``mcap_keys`` (optionally renamed through ``name_mappings``), reads one
+    frame per camera from the recording referenced in ``info`` and adds
+    ``images``, ``img_masks``, ``task_description`` and, if configured,
+    ``embodiment_ids``.
+
+    Args:
+        mcap_keys (List[str]): Sample keys to copy into the inputs.
+        name_mappings (Dict, optional): Maps a key to one or more new names.
+        embodiment_id (int, optional): Embodiment id added to the inputs.
+        num_padding_imgs (int): Extra zero images with False masks.
+    """
+
+    def __init__(self,
+                 mcap_keys: List[str],
+                 name_mappings: Optional[Dict] = None,
+                 embodiment_id: Optional[int] = None,
+                 num_padding_imgs: int = 0):
+        self.mcap_keys = mcap_keys
+        self.name_mappings = name_mappings or {}
+        self.embodiment_id = embodiment_id
+        self.num_padding_imgs = num_padding_imgs
+
+    def __call__(self, data):
+        inputs = dict()
+        for key in self.mcap_keys:
+            names = self.name_mappings.get(key, key)
+            for name in [names] if isinstance(names, str) else names:
+                inputs[name] = data[key]
+        info = data['info']
+        images = read_camera_frames(info['path'], info['camera_topics'],
+                                    info['camera_formats'],
+                                    info['image_log_times'],
+                                    info['image_key_log_times'])
+        img_masks = [True] * len(images)
+        if self.num_padding_imgs > 0:
+            images += [np.zeros_like(images[0])] * self.num_padding_imgs
+            img_masks += [False] * self.num_padding_imgs
+        inputs['images'] = images
+        inputs['img_masks'] = np.array(img_masks)
+        inputs['task_description'] = data['task_description']
+        if self.embodiment_id is not None:
+            inputs['embodiment_ids'] = np.array(self.embodiment_id)
+        return inputs
 
 
 @TRANSFORMS.register_module()
