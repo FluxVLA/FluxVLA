@@ -230,8 +230,8 @@ class McapDataset(Dataset):
             self.action_window_size)
         inside = indices < len(valid)
         clipped = np.minimum(indices, len(valid) - 1)
-        masks = np.where(inside, valid[clipped],
-                         self.supervise_terminal_padding)
+        # Padding repeats the last action, so it is only valid if that is.
+        masks = valid[clipped] & (inside | self.supervise_terminal_padding)
         return episode['actions'][clipped], masks.astype(np.float32)
 
     def __getitem__(self, index: int, dataset_statistics: Dict[str, Any]):

@@ -264,6 +264,17 @@ def test_action_window_pads_episode_end(tmp_path):
         _dataset(path, window_start_idx=-1)
 
 
+def test_terminal_padding_keeps_stale_last_action_masked(tmp_path):
+    path = tmp_path / 'episode.mcap'
+    # Joints stop at 840 ms, so the last camera frame (905 ms) is stale.
+    _write_episode(path, joint_gap_ms=(850, 1000))
+    dataset = _dataset(path, max_age_s=0.05, supervise_terminal_padding=True)
+    np.testing.assert_array_equal(dataset.episodes[0]['valid'],
+                                  [True] * 9 + [False])
+    sample = _sample(dataset, 8)
+    np.testing.assert_array_equal(sample['action_masks'], [1, 0, 0, 0])
+
+
 def test_fps_grid_marks_stale_frames_invalid(tmp_path):
     path = tmp_path / 'episode.mcap'
     _write_episode(path, joint_gap_ms=(400, 700))
