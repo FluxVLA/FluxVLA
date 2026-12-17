@@ -109,6 +109,8 @@ class McapDataset(Dataset):
                  task_map: Optional[Dict[str, str]] = None,
                  cache_dir: Optional[str] = None) -> None:
         super().__init__()
+        assert window_start_idx >= 0, (
+            f'window_start_idx must be >= 0, got {window_start_idx}.')
         state_specs = [_normalize_spec(spec) for spec in state_features]
         action_specs = [_normalize_spec(spec) for spec in action_features]
         self.state_names = [feature_name(spec) for spec in state_specs]

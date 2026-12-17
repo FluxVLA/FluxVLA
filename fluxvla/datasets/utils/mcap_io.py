@@ -18,8 +18,6 @@ from typing import Any, Dict, Iterator, List, Sequence, Tuple
 import av
 import cv2
 import numpy as np
-from mcap.reader import make_reader
-from mcap_ros2.decoder import DecoderFactory
 from scipy.spatial.transform import Rotation
 
 __all__ = [
@@ -31,6 +29,9 @@ __all__ = [
 
 def open_reader(stream):
     """Return an indexed MCAP reader that decodes ROS 2 messages."""
+    from mcap.reader import make_reader
+    from mcap_ros2.decoder import DecoderFactory
+
     return make_reader(stream, decoder_factories=[DecoderFactory()])
 
 

@@ -260,6 +260,8 @@ def test_action_window_pads_episode_end(tmp_path):
     np.testing.assert_allclose(
         sample['actions'][:, 0], [1.6, 1.8, 1.8, 1.8], atol=1e-6)
     np.testing.assert_array_equal(sample['action_masks'], [1, 1, 0, 0])
+    with pytest.raises(AssertionError, match='window_start_idx'):
+        _dataset(path, window_start_idx=-1)
 
 
 def test_fps_grid_marks_stale_frames_invalid(tmp_path):
