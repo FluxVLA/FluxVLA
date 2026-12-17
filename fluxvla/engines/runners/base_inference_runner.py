@@ -406,6 +406,7 @@ class BaseInferenceRunner(PolicyRunnerMixin):
         # Remote responses are already native actions. Some robot overrides
         # directly access self.vla, so use the shared transport explicitly.
         if self._use_remote:
+            self._action_ctx.inference_start = time.time()
             return self._predict_action_remote(inputs)
         return self._predict_action(inputs)
 
