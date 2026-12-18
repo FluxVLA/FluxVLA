@@ -20,6 +20,10 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import numpy as np
+
+from fluxvla.engines.utils.root import TRANSFORMS
+
 GROOT_N17_EMBODIMENT_ALIASES = {
     'LIBERO_PANDA': 'libero_sim',
     'libero_sim': 'libero_sim',
@@ -155,3 +159,75 @@ def load_groot_n17_metadata(
         if key in kwargs and kwargs[key] is not None:
             processor_kwargs[key] = kwargs[key]
     return processor_kwargs
+
+
+DROID_EMBODIMENT = 'oxe_droid_relative_eef_relative_joint'
+
+
+def droid_normalization_statistics(statistics):
+    """Arrange published DROID bounds without estimating or persisting them."""
+    if not isinstance(statistics, dict):
+        raise ValueError('DROID statistics must be a mapping')
+    if 'robolab_droid' in statistics:
+        source = statistics['robolab_droid']
+        try:
+            groups = [(source['proprio'], 'q01', 'q99', (17, )),
+                      (source['action'], 'min', 'max', (40, 17))]
+            for group, low_key, high_key, shape in groups:
+                low = np.asarray(group[low_key], dtype=np.float64)
+                high = np.asarray(group[high_key], dtype=np.float64)
+                if (low.shape != shape or high.shape != shape
+                        or not np.isfinite(low).all()
+                        or not np.isfinite(high).all() or np.any(low > high)):
+                    raise ValueError('Invalid converted DROID statistics')
+        except (KeyError, TypeError) as error:
+            raise ValueError(
+                'Expected converted DROID proprio/action bounds') from error
+        return deepcopy(statistics)
+    if DROID_EMBODIMENT not in statistics:
+        raise ValueError(
+            'Expected published DROID statistics under '
+            f'{DROID_EMBODIMENT!r} or converted robolab_droid bounds')
+    source = statistics[DROID_EMBODIMENT]
+    layout = [('eef_9d', 9), ('gripper_position', 1), ('joint_position', 7)]
+    state = {'q01': [], 'q99': []}
+    action = {'min': [], 'max': []}
+
+    def bounds(group, low_key, high_key, shape):
+        low, high = (np.asarray(group[key]) for key in (low_key, high_key))
+        if (low.shape != shape or high.shape != shape
+                or not np.isfinite(low).all() or not np.isfinite(high).all()
+                or np.any(low > high)):
+            raise ValueError(f'Invalid DROID {low_key}/{high_key} bounds '
+                             f'for {name}, expected {shape}')
+        return low, high
+
+    for name, width in layout:
+        low, high = bounds(source['state'][name], 'q01', 'q99', (width, ))
+        state['q01'].extend(low.tolist())
+        state['q99'].extend(high.tolist())
+        if name == 'gripper_position':
+            low, high = bounds(source['action'][name], 'q01', 'q99', (1, ))
+            low, high = np.broadcast_to(low, (40, 1)), np.broadcast_to(
+                high, (40, 1))
+        else:
+            low, high = bounds(source['relative_action'][name], 'min', 'max',
+                               (40, width))
+        action['min'].append(low)
+        action['max'].append(high)
+    return {
+        'robolab_droid': {
+            'proprio': state,
+            'action': {
+                key: np.concatenate(parts, axis=1).tolist()
+                for key, parts in action.items()
+            }
+        }
+    }
+
+
+@TRANSFORMS.register_module()
+class DroidNormalizationStatistics:
+
+    def __call__(self, statistics):
+        return droid_normalization_statistics(statistics)

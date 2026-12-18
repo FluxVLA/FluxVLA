@@ -178,6 +178,30 @@ class BaseLRSchedulerPolicy:
             self.scheduler.optimizer = optimizer
 
 
+@LR_SCHEDULERS.register_module(name='constant+cosine-decay')
+class ConstantCosineDecayScheduler(BaseLRSchedulerPolicy):
+    """Hold LR for stable_steps completed updates, then decay to zero."""
+
+    def __init__(self, stable_steps: int, decay_steps: Optional[int] = None):
+        super().__init__()
+        if decay_steps is not None and decay_steps <= 0:
+            raise ValueError('decay_steps must be positive when provided')
+        self.stable_steps = stable_steps
+        self.decay_steps = decay_steps
+
+    def build_scheduler(self, runner, optimizer):
+        total = self.decay_steps or runner.num_training_steps
+        if not 0 <= self.stable_steps < total:
+            raise ValueError('stable_steps must be in [0, num_training_steps)')
+
+        def multiplier(completed):
+            decay = max(0, min(total, completed) - self.stable_steps)
+            phase = decay / (total - self.stable_steps)
+            return 0.5 * (1 + math.cos(math.pi * phase))
+
+        return LambdaLR(optimizer, multiplier)
+
+
 @LR_SCHEDULERS.register_module(name=['constant', 'ConstantLRScheduler'])
 class ConstantLRScheduler(BaseLRSchedulerPolicy):
 

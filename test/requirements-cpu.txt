@@ -30,3 +30,7 @@ einops==0.4.1
 # Import and exercise the real DDP runner, including its LoRA precision path.
 peft==0.19.1
 wandb==0.21.0
+
+# GR00T DROID uses the production paired-view augmentation path.
+albumentations==1.4.18
+albucore==0.0.17

@@ -106,6 +106,7 @@ def build_n17_image_transformations_albumentations(
     color_jitter_params,
     shortest_image_edge,
     crop_fraction,
+    letterbox=True,
 ):
     # Albumentations is optional for the rest of FluxVLA. Import its N1.7
     # helpers only when this augmentation path is explicitly enabled.
@@ -118,6 +119,7 @@ def build_n17_image_transformations_albumentations(
         color_jitter_params=color_jitter_params,
         shortest_image_edge=shortest_image_edge,
         crop_fraction=crop_fraction,
+        letterbox=letterbox,
     )
 
 
@@ -195,6 +197,7 @@ class GrootN17ImageAugmentation:
         output_image_key: str = 'images',
         train_mode: bool = True,
         processor_kwargs: Optional[Dict[str, Any]] = None,
+        letterbox: bool = True,
     ) -> None:
         self.processor_path = processor_path
         self.image_key = image_key
@@ -221,8 +224,13 @@ class GrootN17ImageAugmentation:
         if self.use_albumentations:
             self.train_image_transform, self.eval_image_transform = (
                 build_n17_image_transformations_albumentations(
-                    image_target_size, image_crop_size, random_rotation_angle,
-                    color_jitter_params, shortest_image_edge, crop_fraction))
+                    image_target_size,
+                    image_crop_size,
+                    random_rotation_angle,
+                    color_jitter_params,
+                    shortest_image_edge,
+                    crop_fraction,
+                    letterbox=letterbox))
         else:
             self.train_image_transform, self.eval_image_transform = (
                 build_n17_image_transformations(image_target_size,
