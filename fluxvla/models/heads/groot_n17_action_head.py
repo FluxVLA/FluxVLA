@@ -14,6 +14,7 @@
 """FluxVLA-native GR00T N1.7 action head."""
 
 from __future__ import annotations
+import math
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -104,7 +105,7 @@ class GrootN17ActionHead(nn.Module):
 
     supports_gradient_checkpointing = True
 
-    def __init__(self, config, **config_overrides):
+    def __init__(self, config, action_loss_weights=None, **config_overrides):
         super().__init__()
         if config_overrides:
             config_dict = (
@@ -130,6 +131,15 @@ class GrootN17ActionHead(nn.Module):
             self.model = cross_attention_dit.DiT(**diffusion_model_cfg)
 
         self.action_dim = config.max_action_dim
+        self.action_loss_weights = None
+        if action_loss_weights is not None:
+            # Keep loss metadata out of checkpoints; allow meta initialization.
+            weights = tuple(float(w) for w in action_loss_weights)
+            if len(weights) != self.action_dim or any(
+                    not math.isfinite(w) or w <= 0 for w in weights):
+                raise ValueError(
+                    'Expected a positive weight for each action dimension')
+            self.action_loss_weights = weights
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
         self.num_timestep_buckets = config.num_timestep_buckets
@@ -291,7 +301,14 @@ class GrootN17ActionHead(nn.Module):
         action_loss = (
             F.mse_loss(pred_actions, velocity, reduction='none') *
             action_masks)
-        loss = action_loss.sum() / (action_masks.sum() + 1e-6)
+        if self.action_loss_weights is not None:
+            action_loss = action_loss * action_loss.new_tensor(
+                self.action_loss_weights)
+            # Accumulation over a BF16 mask loses count accuracy at H40.
+            loss = action_loss.sum(dtype=torch.float32) / action_masks.sum(
+                dtype=torch.float32).clamp_min(1)
+        else:
+            loss = action_loss.sum() / (action_masks.sum() + 1e-6)
         return {
             'loss': loss,
             'action_loss': action_loss,

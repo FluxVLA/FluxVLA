@@ -77,6 +77,19 @@ FluxVLA Engine is a full-stack, end-to-end engineering platform for deploying em
 - `Generalization`: the remaining 18 post-train novel tasks.
 - The RoboCasa results are evaluated with 50 trials per task.
 
+#### RoboLab
+
+All RoboLab DROID models below are trained on the unified
+[LeRobot DROID 1.0.1 (`lerobot/droid_1.0.1`)](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff)
+dataset. See [DROID training and remote evaluation](docs/robolab_remote_evaluation.md)
+for PI0.5 H32, PI0 H10, GR00T N1.7 H40, and the FluxThemis launcher.
+
+| Model               | Success Rate | Score |
+| ------------------- | -----------: | ----: |
+| FluxVLA(PI0.5)      |       19.42% | 30.67 |
+| FluxVLA(PI0)        |        4.79% | 11.22 |
+| FluxVLA(GR00T N1.7) |       10.85% | 20.68 |
+
 #### RoboDojo
 
 The full RoboDojo evaluation covers 42 benchmark tasks. Each of the 30 standalone tasks uses 50 trials; each of the 12 generalization tasks uses 25 standard-layout and 25 randomized-layout trials. This gives 2,100 trials per model and seed. Each value is reported as progress score / success rate (%). Average equally weights Generalization (the mean of Gen-Std and Gen-Rand), Precision, Long-Horizon, Memory and Open.
@@ -1272,6 +1285,12 @@ VPP2 supports released RoboDojo checkpoints through the native FluxVLA server
 and FluxThemis evaluation client. See the [VPP2 guide](docs/vpp2.md) for setup,
 inference and three-seed evaluation, and the
 [validation results](docs/vpp2.md#validation-results) for results and coverage.
+
+DROID policies on RoboLab (PI0.5 H32, PI0 H10, and GR00T N1.7 H40) also use
+the distributed ZMQ server and FluxThemis launcher, trained on the
+[LeRobot DROID 1.0.1 (`lerobot/droid_1.0.1`)](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff)
+dataset; see [DROID policies on RoboLab](docs/robolab_remote_evaluation.md)
+for asset preparation, training, and serving.
 
 <details>
 <summary><b>Local debugging</b></summary>

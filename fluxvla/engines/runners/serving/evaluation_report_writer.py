@@ -17,8 +17,8 @@
 the ZMQ server. A server passes versioned ``run_start``,
 ``episode_start``, ``episode_end`` and ``run_end`` events to
 ``process_event``.  The writer validates ordering, journals
-accepted events, maintains native live progress, and writes the native LIBERO,
-RoboCasa, or RoboDojo result schema selected by the evaluation config.
+accepted events, maintains native live progress, and writes the result schema
+selected by the evaluation config.
 
 The class deliberately has no transport dependency. Server adapters may
 construct it before binding sockets and later replace the default Overwatch
@@ -55,7 +55,8 @@ LIBERO_SUITE_TASK_COUNTS = {
     'libero_10': 10,
     'libero_90': 90,
 }
-REPORT_KINDS = frozenset({'libero', 'robocasa', 'robodojo', 'handson'})
+REPORT_KINDS = frozenset(
+    {'libero', 'robocasa', 'robodojo', 'handson', 'robolab'})
 ROBOCASA_GROUP_ORDER = ('Cabinet', 'Drawer', 'Microwave', 'Generalization')
 ROBODOJO_DIMENSION_TASKS = {
     'Generalization': (
@@ -340,8 +341,8 @@ class FluxVLAEvaluationReportWriter:
             ``num_trials_per_task_overrides`` entries replace that default
             for exact task ids. LIBERO additionally requires
             ``task_suite_name``; RoboCasa requires ``task_list``.
-        report_kind: Optional ``handson``, ``libero``, ``robocasa``, or
-            ``robodojo`` selector.
+        report_kind: Optional ``handson``, ``libero``, ``robocasa``,
+            ``robodojo``, or ``robolab`` selector.
         logger: Optional ``Callable[[str], None]``. Defaults to Overwatch.
         feishu: Optional mapping with ``sheet_url``, ``app_id``, ``app_secret``
             and ``timeout``. Missing credentials retain the native environment
@@ -756,6 +757,25 @@ class FluxVLAEvaluationReportWriter:
                 raise EvaluationEventError(
                     f'payload.score must be <= 1.0, got {score!r}')
         info = _require_mapping(payload.get('info', {}), 'payload.info')
+        if self.report_kind == 'robolab':
+            native_frozen = _require_bool(
+                info.get('native_frozen', False), 'payload.info.native_frozen')
+            native = _require_mapping(
+                info.get('native_result', {}), 'payload.info.native_result')
+            if native_frozen:
+                native_success = _require_bool(
+                    native.get('success'),
+                    'payload.info.native_result.success')
+                _require_int(
+                    native.get('step'), 'payload.info.native_result.step', 0)
+                if native_success != success:
+                    raise EvaluationEventError(
+                        'payload.success conflicts with the native RoboLab '
+                        'result')
+            elif (success or native.get('success') is not None
+                  or native.get('step') is not None):
+                raise EvaluationEventError(
+                    'A final RoboLab result requires native_frozen=true')
         prediction_metadata = payload.get('prediction_metadata', [])
         if (not isinstance(prediction_metadata, Sequence)
                 or isinstance(prediction_metadata, (str, bytes))):
@@ -790,10 +810,15 @@ class FluxVLAEvaluationReportWriter:
         state.episodes.append(result)
         state.completed_keys.add(episode_key)
         del state.active_episodes[episode_key]
-        successes = sum(bool(item['success']) for item in state.episodes)
-        success_rate = successes / len(state.episodes) * 100
+        scored = state.episodes
+        if self.report_kind == 'robolab':
+            scored = [
+                item for item in scored if item['info'].get('native_frozen')
+            ]
+        successes = sum(bool(item['success']) for item in scored)
+        success_rate = successes / max(1, len(scored)) * 100
         scores = [
-            float(item['score']) for item in state.episodes
+            float(item['score']) for item in scored
             if item.get('score') is not None
         ]
         mean_score = sum(scores) / len(scores) if scores else None
@@ -802,7 +827,11 @@ class FluxVLAEvaluationReportWriter:
             'episodes': len(state.episodes),
             'successes': successes,
         }
-        if score is not None:
+        if self.report_kind == 'robolab':
+            rank_progress['unscored_episodes'] = (
+                len(state.episodes) - len(scored))
+        if score is not None and (self.report_kind != 'robolab'
+                                  or info.get('native_frozen')):
             rank_progress['score'] = score
         if mean_score is not None:
             rank_progress['scored_episodes'] = len(scores)
@@ -913,6 +942,9 @@ class FluxVLAEvaluationReportWriter:
     def _write_task_summary_artifacts(self, state: _RunState, handson) -> Path:
         grouped = defaultdict(list)
         for episode in state.episodes:
+            if (self.report_kind == 'robolab'
+                    and not episode['info'].get('native_frozen', False)):
+                continue
             grouped[episode['task_index']].append(episode)
         suite_dir = state.run_dir / self.task_suite_name
         status_dir = state.run_dir / 'task_status'
@@ -1043,6 +1075,9 @@ class FluxVLAEvaluationReportWriter:
             }
             summary['suite_stats'][self.task_suite_name].update(score_metrics)
             summary['overall'].update(score_metrics)
+        if self.report_kind == 'robolab':
+            summary['overall']['unscored_episodes'] = (
+                len(state.episodes) - total_trials)
         summary_path = state.run_dir / 'summary.json'
         _write_json_atomic(summary_path, summary)
         self._log(f'# episodes completed: {total_trials}')
@@ -1657,6 +1692,8 @@ class FluxVLAEvaluationReportWriter:
 
     def _feishu_eligibility(self, state: _RunState,
                             end: dict) -> tuple[bool, str]:
+        if self.report_kind == 'robolab':
+            return False, 'RoboLab summary is saved locally'
         if end['status'].lower() != 'finished':
             return False, 'run status is not finished'
         if self.expected_task_indexes is None:

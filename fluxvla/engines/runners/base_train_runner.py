@@ -1,4 +1,4 @@
-﻿# Copyright 2026 Limx Dynamics
+# Copyright 2026 Limx Dynamics
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,11 +17,14 @@ import gc
 import inspect
 import math
 import os
+import random
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
@@ -31,6 +34,8 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from fluxvla.engines.utils import check_bf16_supported
 from fluxvla.engines.utils.name_map import str_to_dtype
+from fluxvla.engines.utils.streaming_checkpoint import \
+    resolve_streaming_checkpoint
 from fluxvla.engines.utils.torch_utils import (
     configure_deterministic_training, worker_init_function)
 from ..utils import (build_evaluator_from_cfg, build_lr_scheduler_from_cfg,
@@ -76,6 +81,28 @@ class BaseTrainRunner(ABC):
             Defaults to 'round_robin'.
         sharding_strategy (str, optional): Sharding strategy for
             distributed training. Defaults to 'full-shard'.
+        strict_training_state (bool, optional): Make resume and updates fail
+            instead of silently continuing: the checkpoint must hold the
+            model, step/epoch, optimizer and scheduler state (and the raw
+            training weights when EMA is enabled), and every load must
+            succeed; the optimizer is never rebuilt after a size/shape error.
+            Restored training does not replay the data iterator position.
+            Defaults to False.
+        expected_global_batch_size (int, optional): Required value of
+            per-device batch x world size x gradient accumulation; a mismatch
+            raises at construction. Set to None to accept any value.
+            Defaults to None.
+        resume_data_progress (bool, optional): Save the epoch and the
+            optimizer steps completed in it, and on resume continue the data
+            stream after the samples already trained on, instead of
+            restarting the epoch. Step-based training only; the dataset must
+            implement ``set_resume_position`` and world size, batch,
+            accumulation, workers, sharding, dataset length and shuffle seed
+            must match the checkpoint. Defaults to False.
+        milestone_interval (int, optional): Keep the ``.safetensors``
+            weights of checkpoints whose step is a multiple of this value when
+            older checkpoints are removed; their ``.pt`` training state still
+            follows ``max_keep_ckpts``. Defaults to None.
     """
 
     def __init__(self,
@@ -90,20 +117,24 @@ class BaseTrainRunner(ABC):
                  max_steps: Optional[int] = None,
                  save_epoch_interval: int = 1,
                  save_iter_interval: int = 10000,
-                 max_keep_ckpts: int = 2,
+                 max_keep_ckpts: Optional[int] = 2,
                  lr_scheduler: Dict = None,
                  enable_gradient_checkpointing: bool = True,
                  enable_mixed_precision_training: bool = True,
                  reduce_in_full_precision: bool = True,
                  mixed_precision_dtype: str = 'bf16',
                  keep_params_fp32: bool = False,
-                 grad_accumulation_steps: int = 1,
+                 grad_accumulation_steps: int | str = 1,
                  deterministic_algorithms: bool = False,
                  ema_decay: Optional[float] = None,
                  seed: Optional[int] = None,
                  evaluator: Optional[Dict] = None,
                  tokenizer: Optional[Dict] = None,
                  resume_from: Optional[str] = None,
+                 strict_training_state: bool = False,
+                 expected_global_batch_size: Optional[int] = None,
+                 resume_data_progress: bool = False,
+                 milestone_interval: Optional[int] = None,
                  train_task: str = 'vla',
                  mixed_training: Optional[Dict] = None):
         from ..utils.builder import (build_collator_from_cfg,
@@ -125,7 +156,9 @@ class BaseTrainRunner(ABC):
             raise ValueError('mixed_training requires train_task="mixed".')
 
         per_device_batch_size = cfg.train_dataloader.per_device_batch_size
-        grad_accumulation_steps = int(grad_accumulation_steps)
+        grad_accumulation_steps = self._resolve_grad_accumulation_steps(
+            grad_accumulation_steps, per_device_batch_size,
+            overwatch.world_size(), expected_global_batch_size)
         assert grad_accumulation_steps >= 1, \
             'Gradient accumulation steps must be >= 1!'
 
@@ -171,6 +204,10 @@ class BaseTrainRunner(ABC):
         self.sampler = sampler
         self.save_iter_interval = save_iter_interval
         self.save_epoch_interval = save_epoch_interval
+        if max_keep_ckpts is not None and (isinstance(
+                max_keep_ckpts, bool) or not isinstance(max_keep_ckpts, int)
+                                           or max_keep_ckpts < 1):
+            raise ValueError('max_keep_ckpts must be positive or None')
         self.max_keep_ckpts = max_keep_ckpts
         self.lr_scheduler_cfg = lr_scheduler
         self.enable_gradient_checkpointing = enable_gradient_checkpointing
@@ -211,6 +248,18 @@ class BaseTrainRunner(ABC):
         self.optimizer, self.lr_scheduler = None, None
         self.wandb_mode = os.environ.get('WANDB_MODE', 'online')
         self.resume_from = resume_from
+        self.strict_training_state = bool(strict_training_state)
+        self._check_global_batch_size(expected_global_batch_size)
+        self.expected_global_batch_size = expected_global_batch_size
+        self.resume_data_progress = bool(resume_data_progress)
+        if milestone_interval is not None and int(milestone_interval) <= 0:
+            raise ValueError('milestone_interval must be positive or None.')
+        self.milestone_interval = (None if milestone_interval is None else
+                                   int(milestone_interval))
+        self._epoch_step_count = 0
+        self._resume_epoch_step = 0
+        self._pending_data_progress = None
+        self._train_dataset = None
         # Track if optimizer state was successfully loaded
         self.optimizer_state_loaded = False
         self.num_training_steps = None
@@ -226,6 +275,34 @@ class BaseTrainRunner(ABC):
                 'Only BF16 mixed precision training is supported!'
             assert check_bf16_supported(), \
                 'BFloat16 is not supported on this hardware; unset `mixed_precision`'  # noqa: E501
+
+    @staticmethod
+    def _resolve_grad_accumulation_steps(value, batch_size, world_size,
+                                         expected):
+        """Resolve opt-in automatic accumulation from the effective layout."""
+        if value != 'auto':
+            return int(value)
+        if expected is None:
+            return 1
+        group = int(batch_size) * int(world_size)
+        if group < 1 or int(expected) < 1 or int(expected) % group:
+            raise ValueError('Cannot resolve automatic gradient accumulation: '
+                             f'expected batch {expected}, per-device batch '
+                             f'{batch_size}, world size {world_size}')
+        return int(expected) // group
+
+    def _check_global_batch_size(self, expected: Optional[int]) -> None:
+        """Reject a global batch that differs from the configured recipe."""
+        if expected is None or self.global_batch_size == int(expected):
+            return
+        raise ValueError(
+            f'Global batch {self.global_batch_size} = per-device batch '
+            f'{self.per_device_batch_size} x world size '
+            f'{overwatch.world_size()} x gradient accumulation '
+            f'{self.grad_accumulation_steps} differs from the required '
+            f'{expected}. Change per_device_batch_size or '
+            'grad_accumulation_steps, or explicitly set '
+            'runner.expected_global_batch_size=None.')
 
     def _unwrap_vla(self) -> torch.nn.Module:
         """Return the model underneath a distributed wrapper."""
@@ -537,8 +614,15 @@ class BaseTrainRunner(ABC):
         if overwatch.is_rank_zero():
             overwatch.info(
                 f'Resuming training from checkpoint: {self.resume_from}')
+        checkpoint_path = self.resume_from
+        if (getattr(self, 'checkpoint_storage', 'native') == 'streaming'
+                and str(checkpoint_path).endswith('.json')):
+            checkpoint_path = resolve_streaming_checkpoint(checkpoint_path)
         checkpoint_info = torch.load(
-            self.resume_from, map_location='cpu', weights_only=True)
+            checkpoint_path, map_location='cpu', weights_only=True)
+        strict = getattr(self, 'strict_training_state', False)
+        if strict:
+            self._check_strict_checkpoint(checkpoint_info)
         mixed = getattr(self, '_mixed_training', None)
         if mixed is not None:
             required = {
@@ -584,6 +668,8 @@ class BaseTrainRunner(ABC):
                 if not success:
                     if mixed is not None:
                         raise RuntimeError('Cannot restore mixed optimizer.')
+                    if strict:
+                        raise RuntimeError('Optimizer state was not restored.')
                     if overwatch.is_rank_zero():
                         overwatch.warning(
                             'Failed to load optimizer state. '
@@ -593,6 +679,8 @@ class BaseTrainRunner(ABC):
                 if mixed is not None:
                     raise RuntimeError(
                         'Cannot restore mixed optimizer.') from e
+                if strict:
+                    raise
                 if overwatch.is_rank_zero():
                     overwatch.warning(
                         f'Error loading optimizer state: {e}. '
@@ -617,7 +705,30 @@ class BaseTrainRunner(ABC):
                 if mixed is not None:
                     raise RuntimeError(
                         'Cannot restore mixed scheduler.') from e
+                if strict:
+                    raise
                 overwatch.warning(f'Failed to load scheduler state: {e}')
+
+        if getattr(self, 'resume_data_progress', False):
+            # Applied in run() once the dataset and epoch length are known.
+            progress = checkpoint_info.get('data_progress')
+            # Historical Shanghai checkpoints recorded the index in the
+            # frozen training contract rather than in the data position.
+            if (progress is not None
+                    and 'sample_indices_sha256' not in progress):
+                legacy_contract = checkpoint_info.get('new_training_contract')
+                if isinstance(legacy_contract, dict):
+                    legacy_digest = legacy_contract.get(
+                        'training_index_sha256')
+                    if legacy_digest is not None:
+                        progress = dict(
+                            progress, sample_indices_sha256=legacy_digest)
+            self._pending_data_progress = progress
+            if (self._pending_data_progress is None
+                    and overwatch.is_rank_zero()):
+                overwatch.warning(
+                    'Checkpoint has no data progress; the data stream '
+                    'restarts at the beginning of the current epoch.')
 
         if overwatch.is_rank_zero():
             overwatch.info(
@@ -625,6 +736,158 @@ class BaseTrainRunner(ABC):
                 f'epoch {self.current_epoch}')
         if dist.is_initialized():
             dist.barrier()
+        if getattr(self, 'checkpoint_training_rng', False):
+            self._restore_training_rng(checkpoint_info['runtime_rng_state'])
+
+    def _collect_training_rng(self) -> Dict[str, Any]:
+        """Capture each trainer's main process RNG before saving."""
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        algorithm, keys, position, has_gauss, cached = np.random.get_state()
+        local = {
+            'rank':
+            rank,
+            'python':
+            random.getstate(),
+            'numpy':
+            dict(
+                algorithm=algorithm,
+                keys=keys.tolist(),
+                position=position,
+                has_gauss=has_gauss,
+                cached_gaussian=cached),
+            'torch_cpu':
+            torch.get_rng_state(),
+            'torch_cuda': (torch.cuda.get_rng_state(self.device_id)
+                           if torch.cuda.is_available() else None),
+        }
+        ranks = [local]
+        if dist.is_initialized():
+            ranks = [None] * dist.get_world_size()
+            dist.all_gather_object(ranks, local)
+        return dict(ranks=ranks, worker_rng_replay=False)
+
+    def _restore_training_rng(self, states: Dict[str, Any]) -> None:
+        """Restore the saved main process stream for this rank."""
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        ranks = states['ranks']
+        if len(ranks) != world or ranks[rank]['rank'] != rank:
+            raise ValueError('Checkpoint RNG state does not match this rank')
+        local = ranks[rank]
+        cuda_state = local['torch_cuda']
+        if (cuda_state is not None) != torch.cuda.is_available():
+            raise ValueError('Checkpoint RNG device does not match this run')
+        state = local['numpy']
+        random.setstate(local['python'])
+        np.random.set_state(
+            (state['algorithm'], np.asarray(state['keys'], dtype=np.uint32),
+             state['position'], state['has_gauss'], state['cached_gaussian']))
+        torch.set_rng_state(local['torch_cpu'])
+        if cuda_state is not None:
+            torch.cuda.set_rng_state(cuda_state, self.device_id)
+
+    def _check_strict_checkpoint(self, checkpoint_info: Dict) -> None:
+        """Reject checkpoints that cannot restore the full training state."""
+        required = ['model', 'global_step', 'epoch']
+        if self.optimizer is not None:
+            required.append('optimizer_state_dict')
+        if self.lr_scheduler is not None:
+            required.append('scheduler_state_dict')
+        ema_decay = getattr(self, 'ema_decay', None)
+        if ema_decay is not None:
+            required.append('train_model')
+        if getattr(self, 'resume_data_progress', False):
+            required.append('data_progress')
+        if getattr(self, 'checkpoint_training_rng', False):
+            required.append('runtime_rng_state')
+        missing = [key for key in required if key not in checkpoint_info]
+        if missing:
+            raise KeyError(f'Checkpoint lacks training state: {missing}')
+        if ema_decay is None and 'train_model' in checkpoint_info:
+            raise ValueError('Checkpoint holds EMA weights but EMA is off.')
+        saved_decay = checkpoint_info.get('ema_decay')
+        if ema_decay is not None and saved_decay != ema_decay:
+            raise ValueError(f'Checkpoint EMA decay {saved_decay} differs '
+                             f'from configured {ema_decay}.')
+
+    def _data_progress_signature(self, dataset) -> Dict[str, Any]:
+        """Settings that must match for a saved data position to be valid."""
+        signature = {
+            'world_size': overwatch.world_size(),
+            'per_device_batch_size': self.per_device_batch_size,
+            'grad_accumulation_steps': self.grad_accumulation_steps,
+            'num_workers': self.per_device_num_workers,
+            'sharding_strategy': self.dataset_sharding_strategy,
+            'dataset_length': len(dataset),
+            'steps_per_epoch': self.steps_per_epoch,
+            'dataset_seed': getattr(dataset, 'seed', None),
+            'shuffle': getattr(dataset, 'shuffle', None),
+            'reshuffle_each_epoch': getattr(dataset, 'reshuffle_each_epoch',
+                                            None),
+        }
+
+        leaf = getattr(dataset, 'dataset', dataset)
+        index_digest = getattr(leaf, 'sample_indices_sha256', None)
+        if index_digest is not None:
+            signature['sample_indices_sha256'] = index_digest
+        manifest_digest = getattr(leaf, 'manifest_sha256', None)
+        if manifest_digest is not None:
+            signature['manifest_sha256'] = manifest_digest
+        return signature
+
+    def _data_progress_state(self) -> Dict[str, Any]:
+        """Data position after the optimizer steps completed so far."""
+        state = {
+            'version': 1,
+            'epoch': int(self.current_epoch),
+            'epoch_step': int(self._epoch_step_count),
+        }
+        state.update(self._data_progress_signature(self._train_dataset))
+        return state
+
+    def _apply_data_progress(self, dataset) -> None:
+        """Position the data stream after the samples already trained on."""
+        progress = getattr(self, '_pending_data_progress', None)
+        self._pending_data_progress = None
+        if not getattr(self, 'resume_data_progress', False) or not progress:
+            return
+        if progress.get('version') != 1:
+            raise ValueError(f'Unsupported data progress: {progress!r}')
+        current = self._data_progress_signature(dataset)
+        mismatched = {
+            key: (progress.get(key), value)
+            for key, value in current.items() if progress.get(key) != value
+        }
+        if mismatched:
+            raise ValueError('Cannot resume the data position because these '
+                             f'settings changed (saved, current): '
+                             f'{mismatched}')
+        steps_per_epoch = self.steps_per_epoch
+        epoch, epoch_step = divmod(
+            int(progress['epoch']) * steps_per_epoch +
+            int(progress['epoch_step']), steps_per_epoch)
+        if epoch * steps_per_epoch + epoch_step != self.metric.global_step:
+            raise ValueError(
+                f'Data progress epoch {progress["epoch"]} step '
+                f'{progress["epoch_step"]} does not match global_step '
+                f'{self.metric.global_step} with {steps_per_epoch} steps per '
+                'epoch.')
+        set_resume_position = getattr(dataset, 'set_resume_position', None)
+        if not callable(set_resume_position):
+            raise TypeError(f'{type(dataset).__name__} cannot resume a data '
+                            'position.')
+        set_resume_position(epoch, epoch_step * self.grad_accumulation_steps,
+                            self.per_device_batch_size)
+        self.current_epoch = epoch
+        self._resume_epoch_step = epoch_step
+        if overwatch.is_rank_zero():
+            overwatch.info(f'Resuming data at epoch {epoch}, step '
+                           f'{epoch_step}/{steps_per_epoch}.')
+
+    def _is_milestone_checkpoint(self, file_name: str) -> bool:
+        interval = getattr(self, 'milestone_interval', None)
+        match = re.match(r'step-(\d+)-', file_name)
+        return bool(interval and match and int(match.group(1)) % interval == 0)
 
     def _initialize_ema_parameters(self) -> None:
         """Create FP32/local-shard EMA buffers from current parameters."""
@@ -669,7 +932,8 @@ class BaseTrainRunner(ABC):
 
     def _should_save_step_checkpoint(self) -> bool:
         """Check if checkpoint should be saved (step-based)."""
-        return (self.metric.global_step % self.save_iter_interval) == 0
+        step = self.metric.global_step
+        return step == self.max_steps or step % self.save_iter_interval == 0
 
     def _should_save_epoch_checkpoint(self) -> bool:
         """Check if checkpoint should be saved (epoch-based)."""
@@ -721,12 +985,8 @@ class BaseTrainRunner(ABC):
         return tensor
 
     @staticmethod
-    def _save_model_safetensors(model_state_dicts, safetensors_path):
-        """Save model weights as safetensors alongside the .pt checkpoint.
-
-        Handles both flat state dicts and nested dicts (FSDP with
-        change_key_name) by flattening to a single-level {str: tensor} dict.
-        """
+    def _flatten_model_state_dict(model_state_dicts):
+        """Pack flat/nested model weights using the native export rules."""
         flat_dict = {}
         for key, value in model_state_dicts.items():
             if isinstance(value, dict):
@@ -735,11 +995,20 @@ class BaseTrainRunner(ABC):
                         BaseTrainRunner._tensor_for_safetensors(tensor))
             elif isinstance(value, torch.Tensor):
                 flat_dict[key] = BaseTrainRunner._tensor_for_safetensors(value)
+        return flat_dict
+
+    @staticmethod
+    def _save_model_safetensors(model_state_dicts, safetensors_path):
+        """Save flat or nested weights in the native safetensors format."""
+        flat_dict = BaseTrainRunner._flatten_model_state_dict(
+            model_state_dicts)
         if flat_dict:
             save_file(flat_dict, safetensors_path)
 
     def _cleanup_old_checkpoints(self, checkpoint_dir: str):
         """Clean up old checkpoint files, keeping only the most recent ones."""
+        if self.max_keep_ckpts is None:
+            return
         ckpt_files = sorted(
             [
                 f for f in os.listdir(checkpoint_dir)
@@ -753,7 +1022,9 @@ class BaseTrainRunner(ABC):
                     overwatch.info(f'Removed old checkpoint: {old_ckpt}')
                     sf_file = old_ckpt.replace('.pt', '.safetensors')
                     sf_path = os.path.join(checkpoint_dir, sf_file)
-                    if os.path.exists(sf_path):
+                    if self._is_milestone_checkpoint(old_ckpt):
+                        overwatch.info(f'Kept milestone weights: {sf_file}')
+                    elif os.path.exists(sf_path):
                         os.remove(sf_path)
                         overwatch.info(f'Removed old safetensors: {sf_file}')
                 except Exception as e:
@@ -793,6 +1064,10 @@ class BaseTrainRunner(ABC):
         if self._mixed_training is not None:
             return self._mixed_training.run(self, vla_dataset, eval_dataset)
         self._save_vlm_assets(vla_dataset)
+        if (getattr(self, 'resume_data_progress', False)
+                and self.training_mode != 'step_based'):
+            raise ValueError('resume_data_progress requires max_steps.')
+        self._train_dataset = vla_dataset
         self._configure_dataset_sharding(vla_dataset)
         training_eval_dataset = (
             vla_dataset if eval_dataset is None else eval_dataset)
@@ -821,6 +1096,7 @@ class BaseTrainRunner(ABC):
         self.steps_per_epoch = self._get_steps_per_epoch(vla_dataset)
         self._log_training_info(vla_dataset)
         self.resume()
+        self._apply_data_progress(vla_dataset)
         self._initialize_ema_parameters()
 
         # Dispatch to training mode specific loop
@@ -953,13 +1229,16 @@ class BaseTrainRunner(ABC):
                 initial=self.metric.global_step) as progress:
 
             dataloader_iter = None
-            epoch_step_count = 0
+            # Nonzero only when a saved data position was restored.
+            epoch_step_count = getattr(self, '_resume_epoch_step', 0)
+            self._resume_epoch_step = 0
 
             while self.metric.global_step < self.max_steps:
                 loss, dataloader_iter = self._run_accumulated_training_step(
                     dataloader, dataloader_iter, sampler)
                 self._loss_accumulator.append(loss)
                 epoch_step_count += 1
+                self._epoch_step_count = epoch_step_count
 
                 # Update metrics
                 self.metric.commit(
@@ -986,6 +1265,7 @@ class BaseTrainRunner(ABC):
                         and epoch_step_count >= self.steps_per_epoch):
                     self.current_epoch += 1
                     epoch_step_count = 0
+                    self._epoch_step_count = 0
                     dataloader_iter = None
 
         return self._get_checkpoint_path()
@@ -1210,7 +1490,9 @@ class BaseTrainRunner(ABC):
         except RuntimeError as e:
             if mixed is not None:
                 raise
-            if 'size' in str(e).lower() or 'shape' in str(e).lower():
+            message = str(e).lower()
+            mismatch = 'size' in message or 'shape' in message
+            if mismatch and not getattr(self, 'strict_training_state', False):
                 self._reinit_optimizer()
                 self.optimizer.step()
             else:
@@ -1258,5 +1540,9 @@ class BaseTrainRunner(ABC):
 
     def _get_checkpoint_path(self) -> str:
         """Get latest checkpoint path."""
+        if getattr(self, 'checkpoint_storage', 'native') == 'streaming':
+            return resolve_streaming_checkpoint(
+                Path(self.metric.run_dir) / 'checkpoints' /
+                'latest-checkpoint.json')
         return os.path.join(self.metric.run_dir, 'checkpoints',
                             'latest-checkpoint.pt')
