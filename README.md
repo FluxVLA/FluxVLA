@@ -80,7 +80,7 @@ FluxVLA Engine is a full-stack, end-to-end engineering platform for deploying em
 #### RoboLab
 
 All RoboLab DROID models below are trained on the unified
-[LeRobot DROID 1.0.1 (`lerobot/droid_1.0.1`)](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff)
+[RoboLab DROID LeRobot v3 (`robolab_droid_lerobot_v3`)](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3)
 dataset. See [DROID training and remote evaluation](docs/robolab_remote_evaluation.md)
 for PI0.5 H32, PI0 H10, GR00T N1.7 H40, and the FluxThemis launcher.
 
@@ -1288,7 +1288,7 @@ inference and three-seed evaluation, and the
 
 DROID policies on RoboLab (PI0.5 H32, PI0 H10, and GR00T N1.7 H40) also use
 the distributed ZMQ server and FluxThemis launcher, trained on the
-[LeRobot DROID 1.0.1 (`lerobot/droid_1.0.1`)](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff)
+[RoboLab DROID LeRobot v3 (`robolab_droid_lerobot_v3`)](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3)
 dataset; see [DROID policies on RoboLab](docs/robolab_remote_evaluation.md)
 for asset preparation, training, and serving.
 

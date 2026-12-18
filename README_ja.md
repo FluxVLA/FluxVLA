@@ -77,7 +77,7 @@ FluxVLA Engine は、具現知能（Embodied Intelligence）の実運用を見�
 
 #### RoboLab
 
-以下の RoboLab DROID モデルはすべて統一データセット [LeRobot DROID 1.0.1（`lerobot/droid_1.0.1`）](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff) で学習しています。PI0.5 H32、PI0 H10、GR00T N1.7 H40 および FluxThemis ランチャーの詳細は、[DROID トレーニングとリモート評価](docs/robolab_remote_evaluation.md)を参照してください。
+以下の RoboLab DROID モデルはすべて統一データセット [RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) で学習しています。PI0.5 H32、PI0 H10、GR00T N1.7 H40 および FluxThemis ランチャーの詳細は、[DROID トレーニングとリモート評価](docs/robolab_remote_evaluation.md)を参照してください。
 
 | モデル              | 成功率 | Score |
 | ------------------- | -----: | ----: |
@@ -1162,7 +1162,7 @@ VLM ベースの自動アノテーションを使う場合は、公式 SARM VLM 
 
 VPP2 は、FluxVLA ネイティブサーバーと FluxThemis 評価クライアントを通じて、公開された RoboDojo checkpoint に対応しています。セットアップ、推論、3 シード評価は [VPP2 ガイド](docs/vpp2.md) を、結果と評価範囲は[検証結果](docs/vpp2.md#validation-results)を参照してください。
 
-RoboLab 上の DROID ポリシー（PI0.5 H32、PI0 H10、GR00T N1.7 H40）も分散 ZMQ サーバーと FluxThemis ランチャーを使用し、[LeRobot DROID 1.0.1（`lerobot/droid_1.0.1`）](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff) データセットでトレーニングされています。アセット準備、トレーニング、サービングの詳細は [RoboLab 上の DROID ポリシー](docs/robolab_remote_evaluation.md)を参照してください。
+RoboLab 上の DROID ポリシー（PI0.5 H32、PI0 H10、GR00T N1.7 H40）も分散 ZMQ サーバーと FluxThemis ランチャーを使用し、[RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) データセットでトレーニングされています。アセット準備、トレーニング、サービングの詳細は [RoboLab 上の DROID ポリシー](docs/robolab_remote_evaluation.md)を参照してください。
 
 <details>
 <summary><b>ローカルデバッグ</b></summary>

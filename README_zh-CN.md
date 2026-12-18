@@ -77,7 +77,7 @@ FluxVLA Engine是面向具身智能落地应用的全链路一体化工程平台
 
 #### RoboLab
 
-以下 RoboLab DROID 模型均基于统一的 [LeRobot DROID 1.0.1（`lerobot/droid_1.0.1`）](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff) 数据集训练。PI0.5 H32、PI0 H10、GR00T N1.7 H40 以及 FluxThemis 启动器详见 [DROID 训练与远程评测](docs/robolab_remote_evaluation.md)。
+以下 RoboLab DROID 模型均基于统一的 [RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) 数据集训练。PI0.5 H32、PI0 H10、GR00T N1.7 H40 以及 FluxThemis 启动器详见 [DROID 训练与远程评测](docs/robolab_remote_evaluation.md)。
 
 | 模型                | 成功率 | Score |
 | ------------------- | -----: | ----: |
@@ -1151,7 +1151,7 @@ huggingface-cli download openai/clip-vit-base-patch32 --local-dir ./checkpoints/
 
 VPP2 通过 FluxVLA 原生服务端和 FluxThemis 评测客户端支持公开发布的 RoboDojo checkpoint。环境配置、推理和三种子评测详见 [VPP2 指南](docs/vpp2.md)，结果与评测覆盖范围详见[验证结果](docs/vpp2.md#validation-results)。
 
-RoboLab 上的 DROID 策略（PI0.5 H32、PI0 H10 和 GR00T N1.7 H40）同样使用分布式 ZMQ 服务端和 FluxThemis 启动器，基于 [LeRobot DROID 1.0.1（`lerobot/droid_1.0.1`）](https://huggingface.co/datasets/lerobot/droid_1.0.1/tree/71da9dcba338f53889907ac5762a2ebc6c2e55ff) 数据集训练；数据资产准备、训练与服务部署详见 [RoboLab 上的 DROID 策略](docs/robolab_remote_evaluation.md)。
+RoboLab 上的 DROID 策略（PI0.5 H32、PI0 H10 和 GR00T N1.7 H40）同样使用分布式 ZMQ 服务端和 FluxThemis 启动器，基于 [RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) 数据集训练；数据资产准备、训练与服务部署详见 [RoboLab 上的 DROID 策略](docs/robolab_remote_evaluation.md)。
 
 <details>
 <summary><b>本地调试</b></summary>
