@@ -31,6 +31,11 @@ the latest tag, together with this changelog's documentation additions.
   `check_bf16_supported`, updating utility exports and training runner calls
   without changing hardware detection behavior. External callers must update
   imports of the old name.
+- Native Megatron-Core training now runs through a single entry point: pass a
+  recipe config to `scripts/train_mcore.sh <config>` (extra Megatron arguments
+  are forwarded), where the config selects the recipe through
+  `MegatronTrainRunner`. `WORK_DIR` selects the output directory and configs
+  opt into Megatron checkpoints with `mcore_save: true`.
 
 ### Removed
 
@@ -38,6 +43,15 @@ the latest tag, together with this changelog's documentation additions.
   `tools/hdf_to_lerobot_pipeline.py`, `tools/hdf_to_lerobot_direct_video.py`, and
   the DataConvert guide `docs/data_convert.md`. Convert raw HDF5 recordings to the
   LeRobot Dataset v2.1 format with external tooling before training.
+- The legacy post-hoc Megatron compatibility backend
+  (`MegatronNativeTrainRunner`, `megatron_runtime`, `megatron_parallel`) and its
+  obsolete PI0.5 MCore configs/entry scripts; MCore training now goes through
+  Megatron's own `pretrain` lifecycle only. Launchers that sourced
+  `scripts/train_mcore_{pi05,lingbot_vla_v2}.sh` must use
+  `scripts/train_mcore.sh <config>` instead.
+- Unreferenced one-off alignment diagnostics under `tools/` and the orphan
+  `configs/lingbot_vla_v2/official_optimizer_replay_20261020.yaml`; the
+  test-covered comparison/validation tools remain.
 
 ## [0.1.5]
 

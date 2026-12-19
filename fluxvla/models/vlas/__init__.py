@@ -37,6 +37,7 @@ import_heterogeneous_runtime_symbols(
         'fastwam_vla': ['FastWAMVLA'],
         'handson_openwam': ['HandsOnOpenWAM'],
         'cosmos3_flowmatching': ['Cosmos3FlowMatching'],
+        'lingbot_vla_v2': ['LingBotVLAV2'],
         'openai_vla': ['OpenAIVLA'],
         'minimax_vla': ['MiniMaxVLA'],
     },
