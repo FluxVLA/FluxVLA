@@ -473,6 +473,31 @@ def mha_cross(x, enc, q_w, q_b, kv_w, kv_b, out_w, out_b, num_heads, head_dim):
     return F.linear(out, out_w, out_b)
 
 
+def cross_attn_kv(enc, kv_w, kv_b, num_heads, head_dim):
+    """Project encoder states to cross-attention K and V (one matmul).
+
+    Returns ``(k, v)`` shaped ``(B, num_heads, S_enc, head_dim)``, exactly as
+    ``mha_cross`` builds them, so they can be computed once and reused while
+    ``enc`` is unchanged.
+    """
+    B, S_enc, _ = enc.shape
+    hdim = num_heads * head_dim
+    kv = F.linear(enc, kv_w, kv_b)
+    k, v = kv.split([hdim, hdim], dim=-1)
+    k = k.view(B, S_enc, num_heads, head_dim).transpose(1, 2)
+    v = v.view(B, S_enc, num_heads, head_dim).transpose(1, 2)
+    return k, v
+
+
+def mha_cross_kv(x, k, v, q_w, q_b, out_w, out_b, num_heads, head_dim):
+    """Cross-attention with K and V from ``cross_attn_kv``."""
+    B, S, _ = x.shape
+    q = F.linear(x, q_w, q_b).view(B, S, num_heads, head_dim).transpose(1, 2)
+    out = F.scaled_dot_product_attention(q, k, v)
+    out = out.transpose(1, 2).reshape(B, S, -1).contiguous()
+    return F.linear(out, out_w, out_b)
+
+
 def ff_gelu(x, up_w_T, up_b, down_w, down_b, up_features, up_hidden):
     """FeedForward with fused linear+GELU (Triton) + linear (cuBLAS)."""
     orig_shape = x.shape
@@ -559,6 +584,20 @@ def dit_block_cross(x, enc, temb, n1_w, n1_b, q_w, q_b, kv_w, kv_b, o_w, o_b,
     scale, shift = ada.chunk(2, dim=1)
     h = ada_layer_norm(x, scale, shift)
     x = mha_cross(h, enc, q_w, q_b, kv_w, kv_b, o_w, o_b, nh, hd) + x
+    h = F.layer_norm(x, [dim])
+    x = ff_gelu(h, ff_up_w_T, ff_up_b, ff_dn_w, ff_dn_b, ff_features,
+                ff_hidden) + x
+    return x
+
+
+def dit_block_cross_kv(x, k, v, temb, n1_w, n1_b, q_w, q_b, o_w, o_b,
+                       ff_up_w_T, ff_up_b, ff_dn_w, ff_dn_b, nh, hd, dim,
+                       ff_features, ff_hidden):
+    """``dit_block_cross`` with K and V precomputed by ``cross_attn_kv``."""
+    ada = F.linear(F.silu(temb), n1_w, n1_b)
+    scale, shift = ada.chunk(2, dim=1)
+    h = ada_layer_norm(x, scale, shift)
+    x = mha_cross_kv(h, k, v, q_w, q_b, o_w, o_b, nh, hd) + x
     h = F.layer_norm(x, [dim])
     x = ff_gelu(h, ff_up_w_T, ff_up_b, ff_dn_w, ff_dn_b, ff_features,
                 ff_hidden) + x
