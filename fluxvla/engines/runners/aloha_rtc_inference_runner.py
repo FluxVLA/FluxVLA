@@ -79,14 +79,16 @@ class AlohaRTCInferenceRunner(AlohaInferenceRunner):
         if (prev is not None and self.rtc_config
                 and self.rtc_config.get('enabled', False)):
             remaining = self._remaining_rtc_actions(prev, ctx.inference_start,
-                                                    self.dt)[None]
+                                                    self.dt)
             # Use configured prefix_len, or estimate from last inference time
             prefix_len = self.rtc_config.get('prefix_len')
             if prefix_len is None:
                 prefix_len = int(prev.inference_elapsed * self.publish_rate)
-            prefix_len = min(prefix_len, remaining.shape[1])
+            prefix_len = min(prefix_len, len(remaining))
             if prefix_len > 0:
-                inputs['prev_actions'] = torch.from_numpy(remaining).to(
+                remaining = self._rebase_prefix(remaining, prev.state,
+                                                ctx.state)
+                inputs['prev_actions'] = torch.from_numpy(remaining[None]).to(
                     device=inputs['states'].device,
                     dtype=inputs['states'].dtype)
                 inputs['prefix_len'] = prefix_len
