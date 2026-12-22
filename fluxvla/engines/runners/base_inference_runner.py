@@ -249,6 +249,7 @@ class BaseInferenceRunner(PolicyRunnerMixin):
         # Becomes _prev_ctx in the next iteration for cross-chunk continuity.
         self._prev_ctx = None
         self._action_ctx = SimpleNamespace()
+        self._rtc_action_scale = None
 
         self._policy_new_segment = True
         self.setup_policy(
@@ -325,6 +326,37 @@ class BaseInferenceRunner(PolicyRunnerMixin):
             return raw[previous.executed_steps:]
         offset = (timestamp - previous.action_timestamp) / dt
         return resample_remaining(raw, offset)
+
+    def _rebase_prefix(self, remaining, previous_state, current_state):
+        """Preserve absolute targets when relative actions change anchor."""
+        denormalizer = self.denormalize_action
+        mask = getattr(denormalizer, 'delta_action_mask', None)
+        if mask is None or not np.any(mask):
+            return remaining
+        if getattr(denormalizer, 'clip_normalized_action', False):
+            raise ValueError('RTC delta rebasing requires unclipped action '
+                             'denormalization')
+
+        if self._rtc_action_scale is None:
+            probes = np.stack((np.zeros(remaining.shape[-1], dtype=np.float32),
+                               np.ones(remaining.shape[-1], dtype=np.float32)))
+            decoded = denormalizer(
+                dict(action=probes[None], state=np.zeros_like(previous_state)))
+            scale = decoded[1] - decoded[0]
+            if not np.all(np.isfinite(scale[mask])) or np.any(
+                    scale[mask] == 0):
+                raise ValueError('RTC delta-action scales must be finite and '
+                                 'nonzero')
+            self._rtc_action_scale = scale
+
+        shift = np.asarray(previous_state) - np.asarray(current_state)
+        permutation = getattr(denormalizer, 'state_permutation', None)
+        if permutation is not None:
+            shift = shift[permutation]
+        indices = np.flatnonzero(mask)
+        rebased = remaining.copy()
+        rebased[:, indices] += shift[indices] / self._rtc_action_scale[indices]
+        return rebased
 
     def _stop_policy_execution(self):
         self._policy_stop_event.set()
