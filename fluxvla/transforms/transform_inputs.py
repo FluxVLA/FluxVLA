@@ -621,6 +621,8 @@ class DecodeLeRobotVideoSequence():
 
     Expects ``lerobot_video`` metadata emitted by :class:`SARMDataset` /
     :class:`ARMDataset` and writes ``images`` as ``[T, N, C, H, W]`` numpy.
+    LeRobot v3 may store several episodes in one MP4, so each camera's
+    ``from_timestamp`` is added to the episode-relative timestamps.
     """
 
     def __init__(self,
@@ -648,9 +650,11 @@ class DecodeLeRobotVideoSequence():
                 episode_index,
                 video_key,
             )
+            offset = float(
+                episode_meta.get(f'videos/{video_key}/from_timestamp', 0.0))
             frames = decode_video_frames(
                 video_path,
-                timestamps,
+                [timestamp + offset for timestamp in timestamps],
                 tolerance_s=self.tolerance_s,
                 backend=self.backend,
             )
