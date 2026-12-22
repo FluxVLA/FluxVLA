@@ -38,6 +38,7 @@ test/test_transforms/test_urdf_kinematics.py
 test/test_runners/test_robotwin_denormalize_chain.py
 test/test_datasets/test_parquet_subtask.py
 test/test_datasets/test_lerobot_subtask_vlm.py
+test/test_datasets/test_lerobot_shared_video.py
 test/test_planning
 test/test_runners/test_serving_policy.py
 test/test_runners/test_serving_runner.py

@@ -511,14 +511,16 @@ def _decode_raw_frame(dataset: Dataset, frame_idx: int,
     row = dataset.dataset[frame_idx]
     dataset_idx = dataset._get_dataset_index(frame_idx)
     episode_index = int(row['episode_index'])
+    episode_meta = dataset.episodes_meta[dataset_idx][episode_index]
     video_path = build_lerobot_video_path(
         dataset.data_root_path[dataset_idx],
         dataset.info[dataset_idx],
-        dataset.episodes_meta[dataset_idx][episode_index],
+        episode_meta,
         episode_index,
         image_key,
     )
-    timestamp = float(row['timestamp'])
+    timestamp = float(row['timestamp']) + float(
+        episode_meta.get(f'videos/{image_key}/from_timestamp', 0.0))
     frames = decode_video_frames_torchvision(video_path, [timestamp])
     return normalize_image_to_hwc(frames.numpy())
 
