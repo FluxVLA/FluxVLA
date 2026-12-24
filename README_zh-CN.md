@@ -79,11 +79,11 @@ FluxVLA Engine是面向具身智能落地应用的全链路一体化工程平台
 
 以下 RoboLab DROID 模型均基于统一的 [RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) 数据集训练。PI0.5 H32、PI0 H10、GR00T N1.7 H40 以及 FluxThemis 启动器详见 [DROID 训练与远程评测](docs/robolab_remote_evaluation.md)。
 
-| 模型                | 成功率 | Score |
-| ------------------- | -----: | ----: |
-| FluxVLA(PI0.5)      | 19.42% | 30.67 |
-| FluxVLA(PI0)        |  4.79% | 11.22 |
-| FluxVLA(GR00T N1.7) | 10.85% | 20.68 |
+| 模型                |                                                                                                                            成功率 | Score |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------: | ----: |
+| FluxVLA(PI0.5)      |        [19.42%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robolab_droid_h32_full_finetune_bs256) | 30.67 |
+| FluxVLA(PI0)        |          [4.79%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robolab_droid_h10_full_finetune_bs256) | 11.22 |
+| FluxVLA(GR00T N1.7) | [10.85%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robolab_droid_h40_full_finetune_bs2048) | 20.68 |
 
 #### RoboDojo
 

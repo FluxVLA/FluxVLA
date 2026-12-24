@@ -79,11 +79,11 @@ FluxVLA Engine は、具現知能（Embodied Intelligence）の実運用を見�
 
 以下の RoboLab DROID モデルはすべて統一データセット [RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) で学習しています。PI0.5 H32、PI0 H10、GR00T N1.7 H40 および FluxThemis ランチャーの詳細は、[DROID トレーニングとリモート評価](docs/robolab_remote_evaluation.md)を参照してください。
 
-| モデル              | 成功率 | Score |
-| ------------------- | -----: | ----: |
-| FluxVLA(PI0.5)      | 19.42% | 30.67 |
-| FluxVLA(PI0)        |  4.79% | 11.22 |
-| FluxVLA(GR00T N1.7) | 10.85% | 20.68 |
+| モデル              |                                                                                                                            成功率 | Score |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------: | ----: |
+| FluxVLA(PI0.5)      |        [19.42%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robolab_droid_h32_full_finetune_bs256) | 30.67 |
+| FluxVLA(PI0)        |          [4.79%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robolab_droid_h10_full_finetune_bs256) | 11.22 |
+| FluxVLA(GR00T N1.7) | [10.85%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robolab_droid_h40_full_finetune_bs2048) | 20.68 |
 
 #### RoboDojo
 

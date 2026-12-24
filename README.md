@@ -84,11 +84,11 @@ All RoboLab DROID models below are trained on the unified
 dataset. See [DROID training and remote evaluation](docs/robolab_remote_evaluation.md)
 for PI0.5 H32, PI0 H10, GR00T N1.7 H40, and the FluxThemis launcher.
 
-| Model               | Success Rate | Score |
-| ------------------- | -----------: | ----: |
-| FluxVLA(PI0.5)      |       19.42% | 30.67 |
-| FluxVLA(PI0)        |        4.79% | 11.22 |
-| FluxVLA(GR00T N1.7) |       10.85% | 20.68 |
+| Model               |                                                                                                                      Success Rate | Score |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------: | ----: |
+| FluxVLA(PI0.5)      |        [19.42%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi05_paligemma_robolab_droid_h32_full_finetune_bs256) | 30.67 |
+| FluxVLA(PI0)        |          [4.79%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/pi0_paligemma_robolab_droid_h10_full_finetune_bs256) | 11.22 |
+| FluxVLA(GR00T N1.7) | [10.85%](https://huggingface.co/limxdynamics/FluxVLAEngine/tree/main/gr00t_n17_qwen3vl_2b_robolab_droid_h40_full_finetune_bs2048) | 20.68 |
 
 #### RoboDojo
 
