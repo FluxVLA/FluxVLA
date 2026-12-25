@@ -74,13 +74,10 @@ batch, explicitly set `runner.expected_global_batch_size=None` through
 `--cfg-options` and review the total updates, learning-rate schedule and
 checkpoint milestones for that batch.
 
-To resume from a full checkpoint, keep the saved dataset and loader
-settings, including the rank count, per-rank batch size, number of data
-workers, and accumulation steps. The data position is tied to how those
-settings divide the sample stream. Append:
+To resume from a full checkpoint, append:
 
 ```bash
---resume-from work_dirs/pi05_robolab_droid_h32/checkpoints/latest-checkpoint.json
+--resume-from work_dirs/pi05_robolab_droid_h32/checkpoints/latest-checkpoint.pt
 ```
 
 Use the exported EMA safetensors for evaluation.
@@ -168,8 +165,9 @@ Review topology, resources and run authorization separately. Resume requires the
 state; use the corresponding EMA and tokenizer for serving. Existing
 checkpoints without per-rank RNG state do not guarantee exact replay.
 
-Set the tokenizer to the asset matching the selected EMA. Streaming EMA files
-do not contain a tokenizer; this service requires it independently.
+Set the tokenizer to the asset matching the selected EMA. Exported EMA
+safetensors files do not contain a tokenizer; this service requires it
+independently.
 
 ```bash
 export FLUXVLA_PI0_TOKENIZER=/path/to/paligemma_tokenizer.model

@@ -955,13 +955,13 @@ def test_serving_accepts_only_singleton_batch_for_complete_droid_chunk():
 @pytest.mark.parametrize('world', ['3', '6', '12'])
 def test_groot_inference_config_import_does_not_validate_training_batch(
         monkeypatch, world):
+    from fluxvla.engines.runners.fsdp_train_runner import FSDPTrainRunner
     monkeypatch.setenv('WORLD_SIZE', world)
     cfg = Config.fromfile(str(_GROOT_CONFIG))
     cfg.merge_from_dict({
         'runner.expected_global_batch_size': None,
         'train_dataloader.per_device_batch_size': 16
     })
-    from fluxvla.engines.runners.fsdp_train_runner import FSDPTrainRunner
     assert FSDPTrainRunner._resolve_grad_accumulation_steps(
         cfg.runner.grad_accumulation_steps,
         cfg.train_dataloader.per_device_batch_size, int(world),

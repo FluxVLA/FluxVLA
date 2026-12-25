@@ -27,7 +27,6 @@ from torch.distributed.fsdp import (MixedPrecision, ShardingStrategy,
 from ..utils import initialize_overwatch
 from ..utils.name_map import str_to_dtype
 from ..utils.root import RUNNERS
-from ..utils.streaming_checkpoint import save_streaming_checkpoint
 from .base_train_runner import BaseTrainRunner
 
 overwatch = initialize_overwatch(__name__)
@@ -77,21 +76,10 @@ class FSDPTrainRunner(BaseTrainRunner):
             uses the model's existing policy, ``execution-block`` uses an
             execution-aware policy supplied by the model, and ``root`` wraps
             only the root module. Defaults to ``model``.
-        strict_training_state (bool): Fail on incomplete or unloadable
-            resume state, with exact model key matching; see
-            :class:`BaseTrainRunner`. Defaults to False.
         expected_global_batch_size (int, optional): See
             :class:`BaseTrainRunner`. Defaults to None.
-        resume_data_progress (bool): Save and restore the data position; see
-            :class:`BaseTrainRunner`. Defaults to False.
         milestone_interval (int, optional): Keep milestone weights; see
             :class:`BaseTrainRunner`. Defaults to None.
-        checkpoint_storage (str): ``native`` preserves regular files and
-            symlink latest references. ``streaming`` explicitly uses bounded
-            CPU safetensors writes and a verified latest JSON reference for
-            mounts without file expansion/symlinks. Defaults to ``native``.
-        checkpoint_training_rng (bool): Save and restore the main RNG
-            streams of every rank. Defaults to False.
     """
 
     def __init__(self,
@@ -126,22 +114,14 @@ class FSDPTrainRunner(BaseTrainRunner):
                  resume_from: Optional[str] = None,
                  train_task: str = 'vla',
                  mixed_training: Optional[Dict] = None,
-                 strict_training_state: bool = False,
                  expected_global_batch_size: Optional[int] = None,
-                 resume_data_progress: bool = False,
                  milestone_interval: Optional[int] = None,
-                 checkpoint_storage: str = 'native',
-                 checkpoint_training_rng: bool = False,
                  args=None,
                  *_unused_args,
                  **kwargs) -> None:
         if kwargs:
             fields = ', '.join(sorted(kwargs))
             raise TypeError(f'Unexpected runner config field(s): {fields}')
-        if checkpoint_storage not in ('native', 'streaming'):
-            raise ValueError('checkpoint_storage must be native or streaming')
-        self.checkpoint_storage = checkpoint_storage
-        self.checkpoint_training_rng = checkpoint_training_rng
         device_id = overwatch.local_rank()
         super().__init__(
             cfg=cfg,
@@ -169,9 +149,7 @@ class FSDPTrainRunner(BaseTrainRunner):
             evaluator=evaluator,
             tokenizer=tokenizer,
             resume_from=resume_from,
-            strict_training_state=strict_training_state,
             expected_global_batch_size=expected_global_batch_size,
-            resume_data_progress=resume_data_progress,
             milestone_interval=milestone_interval,
             train_task=train_task,
             mixed_training=mixed_training)
@@ -301,37 +279,6 @@ class FSDPTrainRunner(BaseTrainRunner):
             seed=seed,
         )
 
-    def _save_checkpoint_metadata(self, run_dir: Path) -> None:
-        """Save streaming metadata on rank zero before collective gathering."""
-        streaming = getattr(self, 'checkpoint_storage',
-                            'native') == 'streaming'
-        local_error = None
-        if not streaming or overwatch.is_rank_zero():
-            try:
-                model = self.vla._fsdp_wrapped_module
-                for name in ('llm_backbone', 'vlm_backbone'):
-                    backbone = getattr(model, name, None)
-                    if backbone is not None and hasattr(backbone, 'config'):
-                        backbone.config.to_json_file(
-                            os.path.join(run_dir, f'{name}_config.json'))
-                if self.tokenizer is not None:
-                    self.tokenizer.save_pretrained(
-                        os.path.join(run_dir, 'tokenizer'))
-            except Exception as error:
-                if not streaming:
-                    raise
-                local_error = error
-        if streaming:
-            status = [
-                None if local_error is None else
-                f'{type(local_error).__name__}: {local_error}'
-            ]
-            dist.broadcast_object_list(status, src=0)
-            if status[0] is not None:
-                raise RuntimeError(
-                    f'Checkpoint metadata save failed on rank 0: {status[0]}'
-                ) from local_error
-
     def save_checkpoint(
         self,
         run_dir: Path,
@@ -354,10 +301,17 @@ class FSDPTrainRunner(BaseTrainRunner):
 
         mixed = getattr(self, '_mixed_training', None)
         mixed_state = mixed.checkpoint_state() if mixed is not None else None
-        rng_state = (
-            self._collect_training_rng()
-            if getattr(self, 'checkpoint_training_rng', False) else None)
-        self._save_checkpoint_metadata(run_dir)
+        if hasattr(self.vla._fsdp_wrapped_module, 'llm_backbone'):
+            if hasattr(self.vla._fsdp_wrapped_module.llm_backbone, 'config'):
+                self.vla._fsdp_wrapped_module.llm_backbone.config.to_json_file(  # noqa: E501
+                    os.path.join(run_dir, 'llm_backbone_config.json'))
+        if hasattr(self.vla._fsdp_wrapped_module, 'vlm_backbone'):
+            if hasattr(self.vla._fsdp_wrapped_module.vlm_backbone, 'config'):
+                self.vla._fsdp_wrapped_module.vlm_backbone.config.to_json_file(  # noqa: E501
+                    os.path.join(run_dir, 'vlm_backbone_config.json'))
+
+        if self.tokenizer is not None:
+            self.tokenizer.save_pretrained(os.path.join(run_dir, 'tokenizer'))
         # Summon Full State Dictionary =>> Reconstitute from Shards
         with FSDP.state_dict_type(self.vla, self.fsdp_state_dict_type,
                                   self.fsdp_save_policy):
@@ -431,14 +385,9 @@ class FSDPTrainRunner(BaseTrainRunner):
                 }
                 if mixed_state is not None:
                     checkpoint_dict['mixed_training'] = mixed_state
-                if rng_state is not None:
-                    checkpoint_dict['runtime_rng_state'] = rng_state
                 if train_model_state_dicts is not None:
                     checkpoint_dict['train_model'] = train_model_state_dicts
                     checkpoint_dict['ema_decay'] = self.ema_decay
-                if getattr(self, 'resume_data_progress', False):
-                    checkpoint_dict['data_progress'] = (
-                        self._data_progress_state())
 
                 # Save scheduler state
                 if self.lr_scheduler is not None:
@@ -451,38 +400,30 @@ class FSDPTrainRunner(BaseTrainRunner):
                     checkpoint_dict[
                         'optimizer_state_dict'] = full_optimizer_state_dict
 
-                if (getattr(self, 'checkpoint_storage',
-                            'native') == 'streaming'):
-                    save_streaming_checkpoint(
-                        checkpoint_dict,
-                        self._flatten_model_state_dict(model_state_dicts),
-                        checkpoint_path)
-                    overwatch.info('Saved verified streaming checkpoint and '
-                                   'latest-checkpoint.json')
-                else:
-                    # Preserve the native save and symlink behavior.
-                    torch.save(checkpoint_dict, checkpoint_path)
-                    safetensors_path = checkpoint_path.replace(
-                        '.pt', '.safetensors')
-                    self._save_model_safetensors(model_state_dicts,
-                                                 safetensors_path)
-                    overwatch.info(f'Saved safetensors at: {safetensors_path}')
+                # Save Checkpoint & Copy Latest to `latest-checkpoint.pt`
+                torch.save(checkpoint_dict, checkpoint_path)
 
-                    latest_ckpt_link = os.path.join(checkpoint_dir,
-                                                    'latest-checkpoint.pt')
-                    if os.path.islink(latest_ckpt_link) or os.path.exists(
-                            latest_ckpt_link):
-                        os.remove(latest_ckpt_link)
-                    os.symlink(
-                        os.path.abspath(checkpoint_path), latest_ckpt_link)
+                # Save model weights as safetensors for fast loading
+                safetensors_path = checkpoint_path.replace(
+                    '.pt', '.safetensors')
+                self._save_model_safetensors(model_state_dicts,
+                                             safetensors_path)
+                overwatch.info(f'Saved safetensors at: {safetensors_path}')
 
-                    latest_sf_link = os.path.join(
-                        checkpoint_dir, 'latest-checkpoint.safetensors')
-                    if os.path.islink(latest_sf_link) or os.path.exists(
-                            latest_sf_link):
-                        os.remove(latest_sf_link)
-                    os.symlink(
-                        os.path.abspath(safetensors_path), latest_sf_link)
+                # Create symlink to latest checkpoint
+                latest_ckpt_link = os.path.join(checkpoint_dir,
+                                                'latest-checkpoint.pt')
+                if os.path.islink(latest_ckpt_link) or os.path.exists(
+                        latest_ckpt_link):
+                    os.remove(latest_ckpt_link)
+                os.symlink(os.path.abspath(checkpoint_path), latest_ckpt_link)
+
+                latest_sf_link = os.path.join(checkpoint_dir,
+                                              'latest-checkpoint.safetensors')
+                if os.path.islink(latest_sf_link) or os.path.exists(
+                        latest_sf_link):
+                    os.remove(latest_sf_link)
+                os.symlink(os.path.abspath(safetensors_path), latest_sf_link)
 
                 self._cleanup_old_checkpoints(checkpoint_dir)
 
@@ -748,9 +689,7 @@ class FSDPTrainRunner(BaseTrainRunner):
                 checkpoint_model_state = full_state_dict
 
             # Load the state dict
-            self.vla.load_state_dict(
-                checkpoint_model_state,
-                strict=getattr(self, 'strict_training_state', False))
+            self.vla.load_state_dict(checkpoint_model_state, strict=False)
 
         # Synchronize after loading
         dist.barrier()

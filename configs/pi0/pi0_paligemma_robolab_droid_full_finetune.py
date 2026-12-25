@@ -291,7 +291,6 @@ val_dataloader = None
 # Stop at 75k on the reference 100k LR curve; do not compress the schedule.
 runner = {
     'change_key_name': False,
-    'checkpoint_storage': 'streaming',
     'collator': {
         'keys': [
             'states', 'timestamp', 'images', 'img_masks', 'lang_tokens',
@@ -339,13 +338,11 @@ runner = {
         'weight_decay_all_params': True
     },
     'reduce_in_full_precision': True,
-    'resume_data_progress': True,
     'sampler': None,
     'save_epoch_interval': 1,
     'save_iter_interval': 5000,
     'seed': 42,
     'sharding_strategy': 'full-shard',
-    'strict_training_state': True,
     'tokenizer': None,
     'type': 'FSDPTrainRunner'
 }

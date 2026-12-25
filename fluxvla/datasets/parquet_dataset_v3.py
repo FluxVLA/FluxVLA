@@ -13,7 +13,7 @@
 # limitations under the License.
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Dict, List, Union
 
 import numpy as np
 import torch
@@ -64,22 +64,16 @@ def _extract_task_text(record: Dict[str, Any]) -> str:
     return ''
 
 
-def _load_task_mapping(
-        meta_root: Path,
-        *,
-        validate_path: Optional[Callable[[Path],
-                                         None]] = None) -> Dict[int, str]:
-    path = meta_root / 'tasks.parquet'
-    if not path.exists():
-        path = meta_root / 'tasks.jsonl'
-        if not path.exists():
+def _load_task_mapping(meta_root: Path) -> Dict[int, str]:
+    v3_path = meta_root / 'tasks.parquet'
+    if v3_path.exists():
+        records = _load_parquet_records([v3_path])
+    else:
+        legacy_path = meta_root / 'tasks.jsonl'
+        if not legacy_path.exists():
             raise FileNotFoundError(
                 f'Tasks metadata not found under {meta_root}')
-    if validate_path is not None:
-        validate_path(path)
-    records = (
-        _load_parquet_records([path])
-        if path.suffix == '.parquet' else _load_jsonl_records(path))
+        records = _load_jsonl_records(legacy_path)
 
     tasks = {}
     for fallback_index, record in enumerate(records):

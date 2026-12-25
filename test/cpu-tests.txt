@@ -42,4 +42,4 @@ test/test_planning
 test/test_runners/test_serving_policy.py
 test/test_runners/test_serving_runner.py
 test/test_datasets/test_droid_dataset.py
-test/test_engines/test_strict_training_state.py
+test/test_engines/test_robolab_training_options.py

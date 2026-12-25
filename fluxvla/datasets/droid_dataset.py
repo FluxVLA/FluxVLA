@@ -27,7 +27,6 @@ from scipy.spatial.transform import Rotation
 from torch.utils.data import Dataset
 
 from fluxvla.datasets.parquet_dataset import ParquetDataset
-from fluxvla.datasets.parquet_dataset_v3 import _load_task_mapping
 from fluxvla.engines import DATASETS, build_transform_from_cfg
 
 _EPISODE_CORE_COLUMNS = ('episode_index', 'dataset_from_index',
@@ -87,8 +86,7 @@ class _DroidRows:
 
     columns = COLUMNS
 
-    def __init__(self, root, episodes, info, tasks):
-        self.tasks = tasks
+    def __init__(self, root, episodes, info):
         self.groups = []
         layout = info['data_path']
         files = sorted(
@@ -168,7 +166,16 @@ def _pack(row, fields):
 
 @DATASETS.register_module()
 class DroidParquetDataset(ParquetDataset):
-    """Read fixed starts and build supervised action windows (default H32)."""
+    """Read DROID action windows from frozen sample starts.
+
+    Unlike ParquetDatasetV3, this dataset uses manifest-defined sample
+    indices, reads Parquet row groups on demand, and assembles actions
+    from multiple columns. It also supplies episode-level video metadata
+    for shared LeRobot v3 videos.
+
+    Reuse ParquetDataset's sample transformation and action stacking
+    without its default loading and resampling logic.
+    """
 
     rows_class = _DroidRows
     pack_action = staticmethod(lambda row: _pack(row, ACTION))
@@ -242,10 +249,14 @@ class DroidParquetDataset(ParquetDataset):
             check_input(path)
         episode_columns = _load_episode_columns(episode_paths)
 
-        def check_task(path):
-            check_input(path, required=relative_keys)
+        tasks_path = meta / 'tasks.parquet'
+        if not tasks_path.exists():
+            tasks_path = meta / 'tasks.jsonl'
+            if not tasks_path.exists():
+                raise FileNotFoundError(
+                    f'Tasks metadata not found under {meta}')
+        check_input(tasks_path, required=relative_keys)
 
-        tasks = _load_task_mapping(meta, validate_path=check_task)
         start_key = f'starts/{split}.npy'
         starts_path = manifest_path.parent / start_key
         checked_bytes(starts_path, manifest['outputs_sha256'][start_key])
@@ -255,12 +266,11 @@ class DroidParquetDataset(ParquetDataset):
             raise ValueError('Invalid Droid frozen starts vector')
         self.info = [info]
         self.stats = []
-        self.tasks = [tasks]
         self.data_root_path = [str(root)]
         self.transforms = [
             build_transform_from_cfg(transform) for transform in transforms
         ]
-        self.rows = self.rows_class(root, episode_columns, info, self.tasks[0])
+        self.rows = self.rows_class(root, episode_columns, info)
         self.sample_indices = starts
         self.sample_indices_sha256 = manifest['outputs_sha256'][start_key]
         self.effective_length = len(starts)

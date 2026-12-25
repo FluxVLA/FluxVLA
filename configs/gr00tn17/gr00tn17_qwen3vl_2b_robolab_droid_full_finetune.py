@@ -1229,14 +1229,39 @@ eval = dict(
         ]),
     denormalize_action=dict(type='DenormalizeDroidJointActions'))
 
+_droid_bounds = _training_stats[_tag]
+_dataset_stats = {
+    'robolab_droid':
+    dict(
+        proprio=dict(
+            q01=(_droid_bounds['state']['eef_9d']['q01'] +
+                 _droid_bounds['state']['gripper_position']['q01'] +
+                 _droid_bounds['state']['joint_position']['q01']),
+            q99=(_droid_bounds['state']['eef_9d']['q99'] +
+                 _droid_bounds['state']['gripper_position']['q99'] +
+                 _droid_bounds['state']['joint_position']['q99'])),
+        action=dict(
+            min=[
+                eef + _droid_bounds['action']['gripper_position']['q01'] +
+                joint for eef, joint in zip(
+                    _droid_bounds['relative_action']['eef_9d']['min'],
+                    _droid_bounds['relative_action']['joint_position']['min'])
+            ],
+            max=[
+                eef + _droid_bounds['action']['gripper_position']['q99'] +
+                joint for eef, joint in zip(
+                    _droid_bounds['relative_action']['eef_9d']['max'],
+                    _droid_bounds['relative_action']['joint_position']['max'])
+            ]))
+}
+
 _train_keys = _keys + ['actions', 'action_masks']
 train_dataloader = dict(
     dataset=dict(
         _delete_=True,
         type='DistributedRepeatingDataset',
         statistic_keys=[],
-        dataset_statistics=_training_stats,
-        dataset_statistics_transform=_stats,
+        dataset_statistics=_dataset_stats,
         statistic_name='robolab_droid',
         shuffle=True,
         reshuffle_each_epoch=True,
@@ -1283,13 +1308,10 @@ runner = dict(
     enable_gradient_checkpointing=True,
     keep_params_fp32=False,
     sharding_strategy='shard-grad-op',
-    checkpoint_training_rng=True,
     expected_global_batch_size=2048,
     ema_decay=None,
     save_iter_interval=5000,
     max_keep_ckpts=None,
-    strict_training_state=True,
-    resume_data_progress=True,
     optimizer=dict(type='AdamW', lr=3e-5, weight_decay=1e-5, fused=True),
     lr_scheduler=dict(
         _delete_=True,

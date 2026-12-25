@@ -418,19 +418,16 @@ def test_bad_pose_fields_rejected_before_packing(key, value):
         pack_droid_pose(row, POSE_STATE)
 
 
-def test_pose_config_resume_signature_binds_index_and_manifest(
-        pose_bundle, monkeypatch):
-    import importlib
+def test_pose_config_provides_precomputed_robolab_droid_statistics(
+        pose_bundle):
     from pathlib import Path
-    from types import SimpleNamespace
 
     from mmengine import Config
 
     from fluxvla.datasets.dataset_wrapper import DistributedRepeatingDataset
-    from fluxvla.engines.runners import base_train_runner
-    from fluxvla.engines.runners.fsdp_train_runner import FSDPTrainRunner
+    from fluxvla.transforms.modality_state_action import \
+        droid_normalization_statistics
 
-    importlib.import_module('fluxvla.transforms.modality_state_action')
     pose = open_pose(pose_bundle)
     cfg = Config.fromfile(
         str(
@@ -438,6 +435,9 @@ def test_pose_config_resume_signature_binds_index_and_manifest(
             'gr00tn17_qwen3vl_2b_robolab_droid_full_finetune.py'))
     options = dict(cfg.train_dataloader.dataset)
     options.pop('type')
+    assert 'dataset_statistics_transform' not in options
+    assert options['dataset_statistics'] == droid_normalization_statistics(
+        dict(cfg.model.processor_kwargs.statistics))
     assert isinstance(options['datasets'], dict)
     options['datasets'] = dict(
         options['datasets'],
@@ -445,26 +445,7 @@ def test_pose_config_resume_signature_binds_index_and_manifest(
         manifest_sha256=pose.manifest_sha256,
         transforms=[])
     dataset = DistributedRepeatingDataset(**options)
-    runner = object.__new__(FSDPTrainRunner)
-    runner.per_device_batch_size = 1
-    runner.grad_accumulation_steps = 1
-    runner.per_device_num_workers = 0
-    runner.dataset_sharding_strategy = 'round_robin'
-    runner.steps_per_epoch = 4
-    runner.resume_data_progress = True
-    runner.metric = SimpleNamespace(global_step=0)
-    monkeypatch.setattr(base_train_runner.overwatch, 'world_size', lambda: 1)
-    signature = runner._data_progress_signature(dataset)
-    assert signature['sample_indices_sha256'] == pose.sample_indices_sha256
-    assert signature['manifest_sha256'] == pose.manifest_sha256
-    for field in ('sample_indices_sha256', 'manifest_sha256'):
-        original = getattr(dataset.dataset, field)
-        setattr(dataset.dataset, field, 'changed-digest')
-        runner._pending_data_progress = dict(
-            signature, version=1, epoch=0, epoch_step=0)
-        with pytest.raises(ValueError, match=field):
-            runner._apply_data_progress(dataset)
-        setattr(dataset.dataset, field, original)
+    assert dataset.dataset_statistics == options['dataset_statistics']
 
 
 def test_language_columns_preserve_embedded_separator(droid_bundle):
