@@ -59,8 +59,11 @@ _DISTRIBUTED_ENV_KEYS = (
 
 
 def parse_args():
+    # ``allow_abbrev=False`` keeps Megatron flags (forwarded verbatim by
+    # ``parse_known_args``) from being consumed as prefixes of FluxVLA flags.
     parser = argparse.ArgumentParser(
-        description='Train a model with the given configuration.')
+        description='Train a model with the given configuration.',
+        allow_abbrev=False)
     parser.add_argument(
         '--config',
         type=str,
@@ -362,8 +365,10 @@ def _resolve_train_seed(cfg):
     return None
 
 
-def _set_rank_training_seed(seed):
-    rank_seed = int(seed) + overwatch.rank()
+def _set_rank_training_seed(seed, data_parallel_rank=None):
+    rank = overwatch.rank(
+    ) if data_parallel_rank is None else data_parallel_rank
+    rank_seed = int(seed) + int(rank)
     random.seed(rank_seed)
     np.random.seed(rank_seed)
     torch.manual_seed(rank_seed)
@@ -423,11 +428,81 @@ def _prepare_automatic_dataset_statistics(cfg, work_dir):
     dataset_cfg['dataset_statistics_path'] = str(stats_path)
 
 
-def train(args, cfg):
+def _is_mcore_runner(cfg) -> bool:
+    """Whether the config selects Megatron's native training lifecycle."""
+    runner_cfg = cfg.get('runner', None) if hasattr(cfg, 'get') else None
+    if runner_cfg is None or not hasattr(runner_cfg, 'get'):
+        return False
+    runner_type = runner_cfg.get('type', None)
+    if isinstance(runner_type, str):
+        return runner_type == 'MegatronTrainRunner'
+    return getattr(runner_type, '__name__', None) == 'MegatronTrainRunner'
+
+
+def _has_megatron_save_flag(argv) -> bool:
+    return any(arg == '--save' or arg.startswith('--save=') for arg in argv)
+
+
+def _train_mcore(args, cfg, extra_args=()):
+    """Run one MCore recipe through Megatron's native ``pretrain`` loop.
+
+    The FluxVLA dataset/metric/optimizer config keys are intentionally not
+    consumed here: Megatron's argument namespace and ``pretrain`` own those.
+    Unsupported FluxVLA flags fail explicitly instead of being ignored.
+    """
+    if args.resume_from is not None:
+        raise SystemExit(
+            'MCore runs resume through Megatron checkpoint flags; pass '
+            '--load <checkpoint> after the config instead of --resume-from.')
+    if getattr(args, 'eval_after_train', False):
+        raise SystemExit(
+            '--eval-after-train is not supported for MCore configs; run the '
+            'evaluation entry separately after training.')
+    ignored = [
+        key for key in ('train_dataloader', 'model', 'optimizer',
+                        'lr_scheduler', 'metric', 'eval')
+        if cfg.get(key, None) is not None
+    ]
+    if ignored:
+        overwatch.warning('MCore config ignores FluxVLA-only keys: %s',
+                          ', '.join(ignored))
+    if overwatch.is_rank_zero():
+        _save_resolved_config(cfg, args.work_dir)
+    cfg.runner.cfg = cfg
+    cfg.runner.args = args
+    runner = build_runner_from_cfg(cfg.runner)
+    runner.mcore_args.extend(str(arg) for arg in extra_args)
+    if runner.mcore_save and not _has_megatron_save_flag(runner.mcore_args):
+        runner.mcore_args.extend(['--save', args.work_dir])
+    if not _has_megatron_save_flag(runner.mcore_args):
+        overwatch.warning('MCore run has no checkpoint output; set '
+                          'mcore_save=True in the config or pass --save.')
+    if overwatch.is_rank_zero():
+        # Keep the executed Megatron argument list next to the resolved config
+        # so config-only inspection still reproduces the run.
+        with open(
+                os.path.join(args.work_dir, 'mcore_argv.json'),
+                'w',
+                encoding='utf-8') as handle:
+            json.dump(
+                {
+                    'recipe': runner.mcore_recipe,
+                    'argv': runner.mcore_args
+                },
+                handle,
+                indent=2)
+    runner.run_setup()
+    return runner.run()
+
+
+def train(args, cfg, extra_args=()):
     """Train the model with the given configuration.
 
     Args:
+        args: Parsed FluxVLA command-line arguments.
         cfg (Config): The configuration object containing training settings.
+        extra_args: Additional command-line arguments not consumed by the
+            FluxVLA parser; forwarded to Megatron for MCore configs.
     """
     seed = _resolve_train_seed(cfg)
     if seed is not None:
@@ -436,6 +511,8 @@ def train(args, cfg):
             overwatch.info(f'Training seed set to {seed}.')
 
     os.makedirs(args.work_dir, exist_ok=True)
+    if _is_mcore_runner(cfg):
+        return _train_mcore(args, cfg, extra_args=extra_args)
     _prepare_automatic_dataset_statistics(cfg, args.work_dir)
     dataset = build_dataset_from_cfg(cfg.train_dataloader.dataset)
     eval_dataset = _build_optional_training_eval_dataset(cfg)
@@ -463,7 +540,8 @@ def train(args, cfg):
     runner = build_runner_from_cfg(cfg.runner)  # noqa: F841
     runner.run_setup(n_train_examples=len(dataset))
     if seed is not None:
-        rank_seed = _set_rank_training_seed(seed)
+        rank_seed = _set_rank_training_seed(
+            seed, data_parallel_rank=runner._data_parallel_rank())
         if overwatch.is_rank_zero():
             overwatch.info('Training RNG reset after model setup; '
                            f'rank-local base seed is {rank_seed}.')
@@ -488,8 +566,8 @@ def train(args, cfg):
 
 
 if __name__ == '__main__':
-    args, _ = parse_args()
+    args, extra_args = parse_args()
     cfg = Config.fromfile(args.config)
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
-    train(args, cfg)
+    train(args, cfg, extra_args=extra_args)

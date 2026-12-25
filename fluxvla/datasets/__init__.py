@@ -19,11 +19,13 @@ from .handson_openwam import DenormalizeHandsOnOpenWAM  # noqa: F401
 from .handson_openwam import HandsOnOpenWAMInputs  # noqa: F401
 from .language_chunk_parquet_dataset import *  # noqa: F401, F403
 from .lerobot_subtask_dataset import LeRobotSubtaskDataset  # noqa: F401
+from .lingbot_vla_v2 import *  # noqa: F401, F403
 from .llava_format_dataset import LLaVAFormatDataset  # noqa: F401
 from .mcap_dataset import McapDataset  # noqa: F401
 from .parquet_dataset import *  # noqa: F401, F403
 from .parquet_dataset_v3 import *  # noqa: F401, F403
 from .robodojo_dataset import *  # noqa: F401, F403
 from .sarm_dataset import *  # noqa: F401, F403
+from .teacher_cache import *  # noqa: F401, F403
 from .tool_calling_dataset import *  # noqa: F401, F403
 from .utils import *  # noqa: F401, F403
