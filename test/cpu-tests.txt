@@ -41,3 +41,5 @@ test/test_datasets/test_lerobot_subtask_vlm.py
 test/test_planning
 test/test_runners/test_serving_policy.py
 test/test_runners/test_serving_runner.py
+test/test_datasets/test_droid_dataset.py
+test/test_engines/test_robolab_training_options.py

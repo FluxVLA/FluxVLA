@@ -1460,6 +1460,8 @@ class TransformImage:
             converts it only at the PIL call site.
         letterbox_pad_position (Optional[str]): Region where
             letterbox padding is placed.
+        letterbox_resize_rounding (str): Round resized dimensions with 'round'
+            (the default) or 'floor'. Floor rejects zero-sized results.
     """
 
     def __init__(
@@ -1471,8 +1473,13 @@ class TransformImage:
         stds: Optional[List[Tuple[float, float, float]]] = None,
         letterbox_fill: Optional[List[int]] = None,
         letterbox_pad_position: Optional[str] = None,
+        letterbox_resize_rounding: str = 'round',
         **kwargs: str,
     ) -> None:
+        if letterbox_resize_rounding not in ('round', 'floor'):
+            raise ValueError(
+                'letterbox_resize_rounding must be round or floor')
+        self.letterbox_resize_rounding = letterbox_resize_rounding
         self.use_fused_vision_backbone = use_fused_vision_backbone
         self.image_resize_strategy = image_resize_strategy
 
@@ -1627,8 +1634,14 @@ class TransformImage:
         """
         target_width, target_height = self.resize_params[0]['size']
         ratio = max(img.width / target_width, img.height / target_height)
-        new_w = max(1, round(img.width / ratio))
-        new_h = max(1, round(img.height / ratio))
+        if self.letterbox_resize_rounding == 'floor':
+            new_w, new_h = int(img.width / ratio), int(img.height / ratio)
+            if new_w == 0 or new_h == 0:
+                raise ValueError('Floor letterbox resize produced a zero '
+                                 f'dimension: {(new_w, new_h)}')
+        else:
+            new_w = max(1, round(img.width / ratio))
+            new_h = max(1, round(img.height / ratio))
         img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
         if isinstance(fill_color, list):
             fill_color = tuple(fill_color)
@@ -2137,9 +2150,15 @@ class QWen2VLImageTransform:
         img_key: str = 'images',
         to_tensor: bool = False,
         exact_resize_size: Optional[Tuple[int, int]] = None,
+        use_fast: bool = False,
         **kwargs,
     ) -> None:
-        self.img_transform = Qwen2VLImageProcessorHF(
+        processor_class = Qwen2VLImageProcessorHF
+        if use_fast:
+            from transformers import Qwen2VLImageProcessorFast
+            processor_class = Qwen2VLImageProcessorFast
+        self.use_fast = use_fast
+        self.img_transform = processor_class(
             do_resize=do_resize,
             size=size,
             resample=resample,
@@ -2179,11 +2198,17 @@ class QWen2VLImageTransform:
                                               inputs[self.img_key].shape[-2],
                                               inputs[self.img_key].shape[-1])
         images = self._exact_resize(images)
-        ret_dict = self.img_transform(images)
+        options = {}
+        if self.use_fast:
+            options['return_tensors'] = 'pt'
+        ret_dict = self.img_transform(images, **options)
         if self.to_tensor:
-            inputs[self.img_key] = torch.from_numpy(ret_dict['pixel_values'])
-            inputs['image_grid_thw'] = torch.from_numpy(
+            inputs[self.img_key] = torch.as_tensor(ret_dict['pixel_values'])
+            inputs['image_grid_thw'] = torch.as_tensor(
                 ret_dict['image_grid_thw'])
+        elif self.use_fast:
+            inputs[self.img_key] = ret_dict['pixel_values'].cpu().numpy()
+            inputs['image_grid_thw'] = ret_dict['image_grid_thw'].cpu().numpy()
         else:
             inputs[self.img_key] = ret_dict['pixel_values']
             inputs['image_grid_thw'] = ret_dict['image_grid_thw']

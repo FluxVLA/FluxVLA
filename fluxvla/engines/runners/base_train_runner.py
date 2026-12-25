@@ -1,4 +1,4 @@
-﻿# Copyright 2026 Limx Dynamics
+# Copyright 2026 Limx Dynamics
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ import gc
 import inspect
 import math
 import os
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
@@ -76,6 +77,14 @@ class BaseTrainRunner(ABC):
             Defaults to 'round_robin'.
         sharding_strategy (str, optional): Sharding strategy for
             distributed training. Defaults to 'full-shard'.
+        expected_global_batch_size (int, optional): Required value of
+            per-device batch x world size x gradient accumulation; a mismatch
+            raises at construction. Set to None to accept any value.
+            Defaults to None.
+        milestone_interval (int, optional): Keep the ``.safetensors``
+            weights of checkpoints whose step is a multiple of this value when
+            older checkpoints are removed; their ``.pt`` training state still
+            follows ``max_keep_ckpts``. Defaults to None.
     """
 
     def __init__(self,
@@ -90,20 +99,22 @@ class BaseTrainRunner(ABC):
                  max_steps: Optional[int] = None,
                  save_epoch_interval: int = 1,
                  save_iter_interval: int = 10000,
-                 max_keep_ckpts: int = 2,
+                 max_keep_ckpts: Optional[int] = 2,
                  lr_scheduler: Dict = None,
                  enable_gradient_checkpointing: bool = True,
                  enable_mixed_precision_training: bool = True,
                  reduce_in_full_precision: bool = True,
                  mixed_precision_dtype: str = 'bf16',
                  keep_params_fp32: bool = False,
-                 grad_accumulation_steps: int = 1,
+                 grad_accumulation_steps: int | str = 1,
                  deterministic_algorithms: bool = False,
                  ema_decay: Optional[float] = None,
                  seed: Optional[int] = None,
                  evaluator: Optional[Dict] = None,
                  tokenizer: Optional[Dict] = None,
                  resume_from: Optional[str] = None,
+                 expected_global_batch_size: Optional[int] = None,
+                 milestone_interval: Optional[int] = None,
                  train_task: str = 'vla',
                  mixed_training: Optional[Dict] = None):
         from ..utils.builder import (build_collator_from_cfg,
@@ -125,7 +136,9 @@ class BaseTrainRunner(ABC):
             raise ValueError('mixed_training requires train_task="mixed".')
 
         per_device_batch_size = cfg.train_dataloader.per_device_batch_size
-        grad_accumulation_steps = int(grad_accumulation_steps)
+        grad_accumulation_steps = self._resolve_grad_accumulation_steps(
+            grad_accumulation_steps, per_device_batch_size,
+            overwatch.world_size(), expected_global_batch_size)
         assert grad_accumulation_steps >= 1, \
             'Gradient accumulation steps must be >= 1!'
 
@@ -171,6 +184,10 @@ class BaseTrainRunner(ABC):
         self.sampler = sampler
         self.save_iter_interval = save_iter_interval
         self.save_epoch_interval = save_epoch_interval
+        if max_keep_ckpts is not None and (isinstance(
+                max_keep_ckpts, bool) or not isinstance(max_keep_ckpts, int)
+                                           or max_keep_ckpts < 1):
+            raise ValueError('max_keep_ckpts must be positive or None')
         self.max_keep_ckpts = max_keep_ckpts
         self.lr_scheduler_cfg = lr_scheduler
         self.enable_gradient_checkpointing = enable_gradient_checkpointing
@@ -211,6 +228,12 @@ class BaseTrainRunner(ABC):
         self.optimizer, self.lr_scheduler = None, None
         self.wandb_mode = os.environ.get('WANDB_MODE', 'online')
         self.resume_from = resume_from
+        self._check_global_batch_size(expected_global_batch_size)
+        self.expected_global_batch_size = expected_global_batch_size
+        if milestone_interval is not None and int(milestone_interval) <= 0:
+            raise ValueError('milestone_interval must be positive or None.')
+        self.milestone_interval = (None if milestone_interval is None else
+                                   int(milestone_interval))
         # Track if optimizer state was successfully loaded
         self.optimizer_state_loaded = False
         self.num_training_steps = None
@@ -226,6 +249,34 @@ class BaseTrainRunner(ABC):
                 'Only BF16 mixed precision training is supported!'
             assert check_bf16_supported(), \
                 'BFloat16 is not supported on this hardware; unset `mixed_precision`'  # noqa: E501
+
+    @staticmethod
+    def _resolve_grad_accumulation_steps(value, batch_size, world_size,
+                                         expected):
+        """Resolve opt-in automatic accumulation from the effective layout."""
+        if value != 'auto':
+            return int(value)
+        if expected is None:
+            return 1
+        group = int(batch_size) * int(world_size)
+        if group < 1 or int(expected) < 1 or int(expected) % group:
+            raise ValueError('Cannot resolve automatic gradient accumulation: '
+                             f'expected batch {expected}, per-device batch '
+                             f'{batch_size}, world size {world_size}')
+        return int(expected) // group
+
+    def _check_global_batch_size(self, expected: Optional[int]) -> None:
+        """Reject a global batch that differs from the configured recipe."""
+        if expected is None or self.global_batch_size == int(expected):
+            return
+        raise ValueError(
+            f'Global batch {self.global_batch_size} = per-device batch '
+            f'{self.per_device_batch_size} x world size '
+            f'{overwatch.world_size()} x gradient accumulation '
+            f'{self.grad_accumulation_steps} differs from the required '
+            f'{expected}. Change per_device_batch_size or '
+            'grad_accumulation_steps, or explicitly set '
+            'runner.expected_global_batch_size=None.')
 
     def _unwrap_vla(self) -> torch.nn.Module:
         """Return the model underneath a distributed wrapper."""
@@ -626,6 +677,11 @@ class BaseTrainRunner(ABC):
         if dist.is_initialized():
             dist.barrier()
 
+    def _is_milestone_checkpoint(self, file_name: str) -> bool:
+        interval = getattr(self, 'milestone_interval', None)
+        match = re.match(r'step-(\d+)-', file_name)
+        return bool(interval and match and int(match.group(1)) % interval == 0)
+
     def _initialize_ema_parameters(self) -> None:
         """Create FP32/local-shard EMA buffers from current parameters."""
         if (getattr(self, 'ema_decay', None) is None
@@ -669,7 +725,8 @@ class BaseTrainRunner(ABC):
 
     def _should_save_step_checkpoint(self) -> bool:
         """Check if checkpoint should be saved (step-based)."""
-        return (self.metric.global_step % self.save_iter_interval) == 0
+        step = self.metric.global_step
+        return step == self.max_steps or step % self.save_iter_interval == 0
 
     def _should_save_epoch_checkpoint(self) -> bool:
         """Check if checkpoint should be saved (epoch-based)."""
@@ -740,6 +797,8 @@ class BaseTrainRunner(ABC):
 
     def _cleanup_old_checkpoints(self, checkpoint_dir: str):
         """Clean up old checkpoint files, keeping only the most recent ones."""
+        if self.max_keep_ckpts is None:
+            return
         ckpt_files = sorted(
             [
                 f for f in os.listdir(checkpoint_dir)
@@ -753,7 +812,9 @@ class BaseTrainRunner(ABC):
                     overwatch.info(f'Removed old checkpoint: {old_ckpt}')
                     sf_file = old_ckpt.replace('.pt', '.safetensors')
                     sf_path = os.path.join(checkpoint_dir, sf_file)
-                    if os.path.exists(sf_path):
+                    if self._is_milestone_checkpoint(old_ckpt):
+                        overwatch.info(f'Kept milestone weights: {sf_file}')
+                    elif os.path.exists(sf_path):
                         os.remove(sf_path)
                         overwatch.info(f'Removed old safetensors: {sf_file}')
                 except Exception as e:

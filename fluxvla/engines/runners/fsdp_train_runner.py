@@ -76,6 +76,10 @@ class FSDPTrainRunner(BaseTrainRunner):
             uses the model's existing policy, ``execution-block`` uses an
             execution-aware policy supplied by the model, and ``root`` wraps
             only the root module. Defaults to ``model``.
+        expected_global_batch_size (int, optional): See
+            :class:`BaseTrainRunner`. Defaults to None.
+        milestone_interval (int, optional): Keep milestone weights; see
+            :class:`BaseTrainRunner`. Defaults to None.
     """
 
     def __init__(self,
@@ -90,14 +94,14 @@ class FSDPTrainRunner(BaseTrainRunner):
                  max_steps: int = None,
                  save_epoch_interval: int = 1,
                  save_iter_interval: int = 10000,
-                 max_keep_ckpts: int = 2,
+                 max_keep_ckpts: Optional[int] = 2,
                  lr_scheduler: Optional[Dict] = None,
                  enable_gradient_checkpointing: bool = True,
                  enable_mixed_precision_training: bool = True,
                  reduce_in_full_precision: bool = True,
                  mixed_precision_dtype: str = 'bf16',
                  keep_params_fp32: bool = False,
-                 grad_accumulation_steps: int = 1,
+                 grad_accumulation_steps: int | str = 1,
                  deterministic_algorithms: bool = False,
                  ema_decay: Optional[float] = None,
                  seed: Optional[int] = None,
@@ -110,6 +114,8 @@ class FSDPTrainRunner(BaseTrainRunner):
                  resume_from: Optional[str] = None,
                  train_task: str = 'vla',
                  mixed_training: Optional[Dict] = None,
+                 expected_global_batch_size: Optional[int] = None,
+                 milestone_interval: Optional[int] = None,
                  args=None,
                  *_unused_args,
                  **kwargs) -> None:
@@ -143,6 +149,8 @@ class FSDPTrainRunner(BaseTrainRunner):
             evaluator=evaluator,
             tokenizer=tokenizer,
             resume_from=resume_from,
+            expected_global_batch_size=expected_global_batch_size,
+            milestone_interval=milestone_interval,
             train_task=train_task,
             mixed_training=mixed_training)
         self.cfg = cfg
@@ -428,6 +436,27 @@ class FSDPTrainRunner(BaseTrainRunner):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def _apply_non_hf_gradient_checkpointing(self,
+                                             layer_classes,
+                                             execution_policy=None):
+        """Checkpoint the modules used by the configured execution path."""
+        if not self.enable_gradient_checkpointing:
+            return
+        if not layer_classes and execution_policy is None:
+            return
+        wrapper = partial(
+            checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
+
+        def check_fn(module):
+            if execution_policy is not None:
+                # Joint PI forwards bypass decoder.forward and call MLPs.
+                return execution_policy(
+                    module, recurse=False, nonwrapped_numel=0)
+            return any(isinstance(module, cls) for cls in layer_classes)
+
+        apply_activation_checkpointing(
+            self.vla, checkpoint_wrapper_fn=wrapper, check_fn=check_fn)
+
     def run_setup(self, n_train_examples: int) -> None:
         self.vla.from_pretrained()
         torch.cuda.set_device(device_id := self.device_id)  # noqa: F841
@@ -577,22 +606,11 @@ class FSDPTrainRunner(BaseTrainRunner):
                             ctx_level=1)
                         break
 
-            # Apply PyTorch checkpoint wrapper for non-HF layers
-            if checkpoint_layer_classes:
-                non_reentrant_wrapper = partial(
-                    checkpoint_wrapper,
-                    checkpoint_impl=CheckpointImpl.NO_REENTRANT)
-
-                def check_fn(submodule: nn.Module) -> bool:
-                    for layer_cls in checkpoint_layer_classes:
-                        if isinstance(submodule, layer_cls):
-                            return True
-                    return False
-
-                apply_activation_checkpointing(
-                    self.vla,
-                    checkpoint_wrapper_fn=non_reentrant_wrapper,
-                    check_fn=check_fn)
+            execution_policy = (
+                vla_fsdp_wrapping_policy
+                if self.fsdp_wrap_policy == 'execution-block' else None)
+            self._apply_non_hf_gradient_checkpointing(checkpoint_layer_classes,
+                                                      execution_policy)
 
         # Barrier =>> Sharding takes a minute?
         dist.barrier()

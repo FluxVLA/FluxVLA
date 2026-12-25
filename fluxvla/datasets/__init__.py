@@ -15,6 +15,8 @@
 from .arm_dataset import *  # noqa: F401, F403
 from .balanced_dataset_wrapper import *  # noqa: F401, F403
 from .dataset_wrapper import *  # noqa: F401, F403
+from .droid_dataset import DroidParquetDataset  # noqa: F401
+from .droid_dataset import DroidPoseParquetDataset  # noqa: F401
 from .handson_openwam import DenormalizeHandsOnOpenWAM  # noqa: F401
 from .handson_openwam import HandsOnOpenWAMInputs  # noqa: F401
 from .language_chunk_parquet_dataset import *  # noqa: F401, F403
@@ -24,6 +26,7 @@ from .mcap_dataset import McapDataset  # noqa: F401
 from .parquet_dataset import *  # noqa: F401, F403
 from .parquet_dataset_v3 import *  # noqa: F401, F403
 from .robodojo_dataset import *  # noqa: F401, F403
+from .robolab_dataset import RoboLabEvalDataset  # noqa: F401
 from .sarm_dataset import *  # noqa: F401, F403
 from .tool_calling_dataset import *  # noqa: F401, F403
 from .utils import *  # noqa: F401, F403
