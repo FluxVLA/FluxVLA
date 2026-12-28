@@ -24,6 +24,9 @@ the latest tag, together with this changelog's documentation additions.
 - FluxVLA-specific GitHub issue forms for bug reports and feature requests,
   contribution and validation guidance, a code of conduct with private reporting
   contacts, and a versioned project changelog.
+- PI0.5 training through the native Megatron-Core backend, including the
+  PI0.5 MCore recipe/model/data implementation and native-versus-MCore
+  alignment tooling.
 
 ### Changed
 
@@ -31,6 +34,11 @@ the latest tag, together with this changelog's documentation additions.
   `check_bf16_supported`, updating utility exports and training runner calls
   without changing hardware detection behavior. External callers must update
   imports of the old name.
+- Native Megatron-Core training now runs through a single entry point: pass a
+  recipe config to `scripts/train_mcore.sh <config>` (extra Megatron arguments
+  are forwarded), where the config selects the recipe through
+  `MegatronTrainRunner`. `WORK_DIR` selects the output directory and configs
+  opt into Megatron checkpoints with `mcore_save: true`.
 
 ### Removed
 
