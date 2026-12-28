@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -195,3 +196,107 @@ def test_flow_rng_is_independent_of_batch_order():
     noise_b, time_b = _sample_flow_by_index(indices.flip(0), (2, 3, 5), seed=7)
     torch.testing.assert_close(noise_a[0], noise_b[1])
     torch.testing.assert_close(time_a[0], time_b[1])
+
+
+def test_online_iterable_uses_disjoint_deterministic_dp_samples():
+    from fluxvla.mcore.lingbot_vla_v2.dataset import \
+        LingBotOnlineIterableDataset
+
+    class Indices(torch.utils.data.Dataset):
+
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, index):
+            return {'sample_index': torch.tensor(index)}
+
+    actual = []
+    for rank in range(2):
+        iterator = LingBotOnlineIterableDataset(
+            Indices(),
+            dp_rank=rank,
+            dp_size=2,
+            micro_batch_size=1,
+            sampler_seed=7,
+            repeat=False,
+        )
+        actual.append([int(batch['sample_index']) for batch in iterator])
+    assert set(actual[0]).isdisjoint(actual[1])
+    assert sorted(actual[0] + actual[1]) == list(range(8))
+
+
+def test_online_iterable_resume_offset_rolls_over_epochs():
+    from fluxvla.mcore.lingbot_vla_v2.dataset import \
+        LingBotOnlineIterableDataset
+
+    class Indices(torch.utils.data.Dataset):
+
+        def __len__(self):
+            return 4
+
+        def __getitem__(self, index):
+            return {'sample_index': torch.tensor(index)}
+
+    resumed = LingBotOnlineIterableDataset(
+        Indices(),
+        dp_rank=0,
+        dp_size=1,
+        micro_batch_size=1,
+        sampler_seed=7,
+        start_iteration=5,
+        repeat=False,
+    )
+    expected_sampler = torch.utils.data.DistributedSampler(
+        list(range(4)), num_replicas=1, rank=0, shuffle=True, seed=7)
+    expected_sampler.set_epoch(1)
+    expected = list(expected_sampler)[1:]
+    assert [int(batch['sample_index']) for batch in resumed] == expected
+
+
+def test_local_resume_batch_offset_accounts_for_gradient_accumulation():
+    from fluxvla.mcore.lingbot_vla_v2.dataset import _local_batch_offset
+
+    args = SimpleNamespace(
+        consumed_train_samples=0,
+        iteration=3,
+        global_batch_size=64,
+        micro_batch_size=4,
+    )
+    assert _local_batch_offset(args, dp_size=4) == 12
+    args.consumed_train_samples = 128
+    assert _local_batch_offset(args, dp_size=4) == 8
+
+
+def test_lingbot_data_mode_arguments_default_to_online():
+    import argparse
+
+    from fluxvla.mcore.lingbot_vla_v2.provider import get_lingbot_args
+
+    parser = argparse.ArgumentParser()
+    get_lingbot_args(parser)
+    args = parser.parse_args([
+        '--lingbot-native-config',
+        'config',
+        '--lingbot-checkpoint',
+        'checkpoint',
+        '--lingbot-tokenizer-path',
+        'tokenizer',
+    ])
+    assert args.lingbot_data_mode == 'online'
+    assert args.lingbot_manifest is None
+    assert args.lingbot_online_teacher_mode == 'disabled'
+
+
+def test_online_flow_only_explicitly_disables_alignment_heads():
+    from fluxvla.mcore.lingbot_vla_v2.provider import _model_config_overrides
+
+    args = SimpleNamespace(
+        lingbot_attention_implementation='eager',
+        lingbot_vit_attn_implementation='flash_attention_2',
+        lingbot_moe_implementation='auto',
+        lingbot_data_mode='online',
+        lingbot_online_teacher_mode='disabled',
+    )
+    overrides = _model_config_overrides(
+        args, requested_sp=False, requested_ep=False)
+    assert overrides['align_params'] == {}

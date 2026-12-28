@@ -35,6 +35,33 @@ bash scripts/train.sh \
   configs/lingbot_vla_v2/lingbot_vla_v2_online_flow_only_100.py "$WORK_DIR"
 ```
 
+For MCore online training, also set the read-only Megatron-LM checkout:
+
+```bash
+export MEGATRON_ROOT=/path/to/Megatron-LM
+WORK_DIR=work_dirs/lingbot_mcore NPROC_PER_NODE=4 TP=1 EP=1 MB=1 GB=64 STEPS=100 \
+  bash scripts/train_mcore.sh \
+    configs/lingbot_vla_v2/lingbot_vla_v2_mcore.py \
+    --lingbot-sampler-seed 42
+```
+
+The config selects the recipe through `MegatronTrainRunner`; the same
+`scripts/train.py` entry runs PI0.5
+(`configs/pi05/pi05_paligemma_libero_10_mcore.py`) and LingBot. MCore configs
+persist Megatron checkpoints under `WORK_DIR` because their `mcore_save` flag
+is enabled; pass `--save <dir>` yourself to override the location.
+
+Match Native gradient accumulation, LR/scheduler, precision, attention/MoE,
+trainable scope, noise/time and sample stream before comparing losses. The
+MCore launch script defaults to sampler seed 42 and a training/worker seed of
+42; changing one must be reflected in the reference configuration.
+
+The `*_parity.py` replay configs and `run_lingbot_gb64_4gpu_case.sh` instead
+require `LINGBOT_MANIFEST` pointing to an existing captured-input manifest.
+Input artifacts are never inferred from the output directory. The GB64 case
+script explicitly selects replay for both backends. Do not present replay
+throughput as online data-loading throughput.
+
 ## Worker policy
 
 Replay diagnostics keep `num_workers=0` to reduce debugging variables. Online

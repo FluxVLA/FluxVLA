@@ -29,12 +29,16 @@ def test_single_native_entry_and_recipe_registry():
 
     recipes = (ROOT / 'fluxvla/mcore/recipes.py').read_text()
     assert "'pi05'" in recipes
+    assert "'lingbot-vla-v2'" in recipes
 
-    config = (ROOT /
-              'configs/pi05/pi05_paligemma_libero_10_mcore.py').read_text()
-    assert "type='MegatronTrainRunner'" in config
-    assert 'mcore_recipe=' in config
-    assert 'mcore_save=True' in config
+    for config_name in (
+            'configs/pi05/pi05_paligemma_libero_10_mcore.py',
+            'configs/lingbot_vla_v2/lingbot_vla_v2_mcore.py',
+    ):
+        config = (ROOT / config_name).read_text()
+        assert "type='MegatronTrainRunner'" in config
+        assert 'mcore_recipe=' in config
+        assert 'mcore_save=True' in config
 
 
 def test_mcore_root_does_not_bind_a_concrete_model():

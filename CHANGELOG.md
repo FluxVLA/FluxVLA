@@ -28,6 +28,7 @@ the latest tag, together with this changelog's documentation additions.
 - Native LingBot-VLA-v2 support: the FluxVLA-owned model core, online
   LeRobot Parquet datasets/transforms, teacher-cache dataset, FSDP2/Muon
   optimizer support, configs and alignment tools.
+- LingBot-VLA-v2 training through the Megatron-Core backend.
 
 ### Changed
 

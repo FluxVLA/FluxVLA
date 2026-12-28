@@ -11,6 +11,8 @@ from typing import Any, Mapping
 
 RECIPE_MODULES: Mapping[str, tuple[str, str]] = {
     'pi05': ('fluxvla.mcore.pi05.recipe', 'PI05_SPEC'),
+    'lingbot-vla-v2':
+    ('fluxvla.mcore.lingbot_vla_v2.recipe', 'LINGBOT_VLA_V2_SPEC'),
 }
 
 

@@ -11,14 +11,17 @@ import pytest
 from mmengine import Config
 
 ROOT = Path(__file__).parents[1]
-CONFIG_NAMES = ('configs/pi05/pi05_paligemma_libero_10_mcore.py', )
+CONFIG_NAMES = (
+    'configs/pi05/pi05_paligemma_libero_10_mcore.py',
+    'configs/lingbot_vla_v2/lingbot_vla_v2_mcore.py',
+)
 
 
 def test_recipe_registry_lists_and_validates_known_recipes():
     from fluxvla.mcore.recipes import (available_mcore_recipes,
                                        resolve_mcore_recipe)
 
-    assert available_mcore_recipes() == ('pi05', )
+    assert available_mcore_recipes() == ('lingbot-vla-v2', 'pi05')
     with pytest.raises(ValueError, match='Unknown MCore recipe'):
         resolve_mcore_recipe('missing-recipe')
 

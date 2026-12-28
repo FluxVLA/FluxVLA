@@ -18,6 +18,20 @@ def test_native_core_import_does_not_load_reference_lingbot_package():
                    for name in sys.modules)
 
 
+def test_native_mcore_launcher_has_no_reference_source_root_argument():
+    from pathlib import Path
+
+    root = Path(__file__).parents[1]
+    sources = [
+        (root / 'configs' / 'lingbot_vla_v2' /
+         'lingbot_vla_v2_mcore.py').read_text(encoding='utf-8'),
+        (root / 'scripts' / 'train_mcore.sh').read_text(encoding='utf-8'),
+    ]
+    for text in sources:
+        assert '--lingbot-source-root' not in text
+        assert 'lingbot-vla-v2/golden_artifacts' not in text
+
+
 def test_lingbot_forward_smoke_checkpoint_is_environment_overridable():
     from pathlib import Path
 

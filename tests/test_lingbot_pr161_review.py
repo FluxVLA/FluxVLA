@@ -4,8 +4,12 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import random
 import re
+import subprocess
+import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +17,7 @@ import numpy as np
 import pytest
 import torch
 from mmengine.config import Config
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / 'configs/lingbot_vla_v2'
@@ -203,6 +207,80 @@ def test_worker_seed_uses_logical_dp_not_local_rank(monkeypatch):
         torch.set_rng_state(torch_state)
 
 
+@pytest.mark.parametrize('workers', [0, 2])
+def test_online_worker_sample_contract_survives_rollover_and_resume(
+        norm_stats, workers):
+    from fluxvla.mcore.lingbot_vla_v2.dataset import \
+        LingBotOnlineIterableDataset
+
+    dataset = _TransformedDataset(
+        _FakeRawDataset(8),
+        norm_stats_path=str(norm_stats),
+        tokenizer_path='unused',
+        processor=_FakeProcessor(),
+        action_horizon=2,
+        tokenizer_max_length=6,
+        flow_rng_seed=42,
+    )
+    full = LingBotOnlineIterableDataset(
+        dataset,
+        dp_rank=0,
+        dp_size=2,
+        micro_batch_size=2,
+        sampler_seed=42,
+        num_workers=workers)
+    batches = [next(full) for _ in range(4)]
+    resumed = LingBotOnlineIterableDataset(
+        dataset,
+        dp_rank=0,
+        dp_size=2,
+        micro_batch_size=2,
+        sampler_seed=42,
+        num_workers=workers,
+        start_iteration=3)
+    actual = next(resumed)
+    for key in actual:
+        assert torch.equal(actual[key], batches[3][key]), key
+    # Native DataLoader-style batching and the MCore iterable consume the
+    # same sampler stream and per-index flow targets in the first epoch.
+    sampler = DistributedSampler(
+        dataset, num_replicas=2, rank=0, shuffle=True, seed=42)
+    native = DataLoader(
+        dataset, batch_size=2, sampler=sampler, num_workers=workers)
+    for expected, batch in zip(native, batches[:2]):
+        for key in expected:
+            assert torch.equal(expected[key], batch[key]), key
+
+
+def test_mcore_matches_native_worker_random_streams():
+    from fluxvla.engines.utils.torch_utils import worker_init_function
+    from fluxvla.mcore.lingbot_vla_v2.dataset import \
+        LingBotOnlineIterableDataset
+
+    dataset = _RandomDataset()
+    sampler = DistributedSampler(
+        dataset, num_replicas=2, rank=1, shuffle=True, seed=42)
+    native = DataLoader(
+        dataset,
+        batch_size=2,
+        sampler=sampler,
+        num_workers=2,
+        drop_last=True,
+        generator=torch.Generator().manual_seed(43),
+        worker_init_fn=partial(worker_init_function, data_parallel_rank=1))
+    mcore = LingBotOnlineIterableDataset(
+        dataset,
+        dp_rank=1,
+        dp_size=2,
+        micro_batch_size=2,
+        sampler_seed=42,
+        num_workers=2,
+        repeat=False)
+    for expected, actual in zip(native, mcore, strict=True):
+        for key in expected:
+            assert torch.equal(expected[key], actual[key]), key
+
+
 def test_unknown_parquet_version_is_explicitly_rejected():
     from fluxvla.transforms.lingbot_online import LingBotParquetInputs
 
@@ -237,6 +315,70 @@ def test_only_one_production_lingbot_dataset_entrypoint():
     assert dataset.type == 'ParquetDataset'
     assert [transform.type for transform in dataset.transforms
             ] == ['LingBotParquetInputs', 'LingBotSampleTransform']
+
+
+def test_mcore_online_builder_uses_same_dataset_and_decode_contract(
+        monkeypatch):
+    import fluxvla.datasets.parquet_dataset as parquet_module
+
+    # Load the data provider module without importing the MCore recipe
+    # package; Megatron is not installed for this CPU wiring check.
+    mcore_data = _load_test_helpers(
+        'lingbot_mcore_online_dataset',
+        ROOT / 'fluxvla/mcore/lingbot_vla_v2/dataset.py')
+    # No initialized process group or CUDA required to check provider wiring.
+    parallel_state = SimpleNamespace(
+        get_data_parallel_rank=lambda: 1,
+        get_data_parallel_world_size=lambda: 2)
+    monkeypatch.setitem(sys.modules, 'megatron.core',
+                        SimpleNamespace(parallel_state=parallel_state))
+    captured = {}
+
+    def build_dataset(*args, **kwargs):
+        captured.update(kwargs)
+        return _RandomDataset()
+
+    def build_from_cfg(cfg, *args, **kwargs):
+        captured.update(dict(cfg))
+        return _RandomDataset()
+
+    # Cover direct construction and registry construction of the reader.
+    monkeypatch.setattr(parquet_module, 'ParquetDataset', build_dataset)
+    monkeypatch.setattr(
+        'fluxvla.datasets.ParquetDataset', build_dataset, raising=False)
+    # The dummy online path has no meta/info.json; pin the reader version.
+    monkeypatch.setattr('fluxvla.datasets.lingbot_vla_v2.parquet_reader_type',
+                        lambda _path: 'ParquetDataset')
+    monkeypatch.setattr('fluxvla.engines.build_dataset_from_cfg',
+                        build_from_cfg)
+    monkeypatch.setattr('fluxvla.engines.utils.builder.build_dataset_from_cfg',
+                        build_from_cfg)
+    args = SimpleNamespace(
+        micro_batch_size=2,
+        global_batch_size=4,
+        lingbot_data_path='online-data',
+        lingbot_norm_stats='stats',
+        lingbot_tokenizer_path='tokenizer',
+        lingbot_video_backend='pyav',
+        lingbot_resize_dtype='uint8')
+    train, valid, test = mcore_data.build_lingbot_datasets(args)
+    cfg = dict(captured['datasets']) if 'datasets' in captured else captured
+    assert cfg.pop('type',
+                   'ParquetDataset') in ('ParquetDataset', 'ParquetDatasetV3')
+    assert cfg['data_root_path'] == 'online-data'
+    transforms = {item['type']: item for item in cfg['transforms']}
+    inputs = transforms['LingBotParquetInputs']
+    sample = transforms['LingBotSampleTransform']
+    assert inputs['video_backend'] == 'pyav'
+    assert inputs['resize_dtype'] == 'uint8'
+    assert inputs['action_horizon'] == 50
+    assert inputs['image_size'] == 256
+    assert inputs['use_future_images'] is True
+    assert sample['norm_stats_path'] == 'stats'
+    assert sample['tokenizer_path'] == 'tokenizer'
+    assert train.dataset is valid.dataset
+    assert train.dp_rank == 1 and train.dp_size == 2
+    assert test is None
 
 
 @pytest.mark.parametrize('horizon', [1, 2, 5])
@@ -577,6 +719,125 @@ def test_v3_real_media_decode_and_tail_padding(tmp_path, norm_stats, storage,
     else:
         assert not set(ROBOTWIN_CAMERA_KEYS) & set(
             actual._window_rows().column_names)
+
+
+def _mcore_launcher_harness(tmp_path):
+    """Capture argv instead of starting torchrun; no GPU/model is needed."""
+    inputs = tmp_path / 'external inputs with spaces'
+    inputs.mkdir()
+    for name in ('checkpoint', 'tokenizer', 'dataset', 'megatron'):
+        (inputs / name).mkdir()
+    (inputs / 'model.yaml').write_text('model: {}\ntrain: {}\n')
+    (inputs / 'manifest.json').write_text('{}\n')
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    captured = tmp_path / 'argv.json'
+    python = bindir / 'python'
+    python.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+                      "open(os.environ['CAPTURE_ARGV'], 'w').write("
+                      'json.dumps(sys.argv[1:]))\n')
+    python.chmod(0o755)
+    env = {
+        **os.environ,
+        'PATH': f'{bindir}{os.pathsep}{os.environ["PATH"]}',
+        'CAPTURE_ARGV': str(captured),
+        'MEGATRON_ROOT': str(inputs / 'megatron'),
+    }
+    return inputs, env, captured
+
+
+@pytest.mark.skipif(
+    sys.platform == 'win32', reason='bash launcher is executed on POSIX CI')
+def test_mcore_launcher_forwards_config_and_extra_args(tmp_path):
+    inputs, env, captured = _mcore_launcher_harness(tmp_path)
+    del inputs
+    config = ROOT / 'configs/lingbot_vla_v2/lingbot_vla_v2_mcore.py'
+    script = ROOT / 'scripts/train_mcore.sh'
+    subprocess.run([
+        'bash',
+        script.as_posix(),
+        config.as_posix(), '--lingbot-sampler-seed', '42'
+    ],
+                   env=env,
+                   cwd=tmp_path,
+                   check=True)
+    args = json.loads(captured.read_text())
+    assert args[args.index('--config') + 1] == config.as_posix()
+    assert 'work_dirs/mcore' in args[args.index('--work-dir') + 1]
+    assert args[args.index('--lingbot-sampler-seed') + 1] == '42'
+
+
+@pytest.mark.skipif(
+    sys.platform == 'win32', reason='bash launcher is executed on POSIX CI')
+def test_mcore_launcher_rejects_missing_megatron_checkout(tmp_path):
+    _inputs, env, captured = _mcore_launcher_harness(tmp_path)
+    env['MEGATRON_ROOT'] = str(tmp_path / 'missing megatron')
+    config = ROOT / 'configs/lingbot_vla_v2/lingbot_vla_v2_mcore.py'
+    result = subprocess.run([
+        'bash', (ROOT / 'scripts/train_mcore.sh').as_posix(),
+        config.as_posix()
+    ],
+                            env=env,
+                            cwd=tmp_path,
+                            capture_output=True,
+                            text=True)
+    assert result.returncode != 0
+    assert 'MEGATRON_ROOT' in result.stderr
+    assert not captured.exists()
+
+
+@pytest.mark.parametrize('mode', ['online', 'replay'])
+def test_mcore_config_builds_recipe_args(monkeypatch, tmp_path, mode):
+    inputs, _env, _captured = _mcore_launcher_harness(tmp_path)
+    monkeypatch.setenv('LINGBOT_CHECKPOINT', str(inputs / 'checkpoint'))
+    monkeypatch.setenv('LINGBOT_TOKENIZER_PATH', str(inputs / 'tokenizer'))
+    monkeypatch.setenv('LINGBOT_NATIVE_CONFIG', str(inputs / 'model.yaml'))
+    monkeypatch.setenv('LINGBOT_DATA_PATH', str(inputs / 'dataset'))
+    monkeypatch.setenv('LINGBOT_MANIFEST', str(inputs / 'manifest.json'))
+    monkeypatch.setenv('LINGBOT_DATA_MODE', mode)
+    monkeypatch.setenv('LINGBOT_NUM_WORKERS', '2')
+    # Parse eagerly: mmengine enables lazy parsing when it cannot see the
+    # standard library, which is environment-specific and not the CI path.
+    config = Config.fromfile(
+        str(ROOT / 'configs/lingbot_vla_v2/lingbot_vla_v2_mcore.py'),
+        lazy_import=False)
+    args = list(config.runner.mcore_args)
+    assert args[args.index('--lingbot-data-mode') + 1] == mode
+    assert args[args.index('--lingbot-checkpoint') + 1] == str(inputs /
+                                                               'checkpoint')
+    assert args[args.index('--lingbot-native-config') + 1] == str(inputs /
+                                                                  'model.yaml')
+    assert args[args.index('--lingbot-sampler-seed') + 1] == '42'
+    if mode == 'online':
+        assert args[args.index('--lingbot-num-workers') + 1] == '2'
+        assert Path(args[args.index('--lingbot-norm-stats') + 1]).is_file()
+        assert '--lingbot-manifest' not in args
+    else:
+        assert args[args.index('--lingbot-manifest') + 1] == str(
+            inputs / 'manifest.json')
+        assert '--lingbot-data-path' not in args
+    assert config.runner.mcore_recipe == 'lingbot-vla-v2'
+    assert config.runner.mcore_save is True
+    assert 'LINGBOT_CHECKPOINT' in config.runner.mcore_required_env
+
+
+def test_loader_generator_does_not_consume_global_torch_rng():
+    from fluxvla.mcore.lingbot_vla_v2.dataset import \
+        LingBotOnlineIterableDataset
+
+    class Indices(Dataset):
+
+        def __len__(self):
+            return 4
+
+        def __getitem__(self, index):
+            return {'sample_index': torch.tensor(index)}
+
+    state = torch.get_rng_state().clone()
+    iterator = LingBotOnlineIterableDataset(
+        Indices(), dp_rank=0, dp_size=1, micro_batch_size=1)
+    next(iterator)
+    assert torch.equal(state, torch.get_rng_state())
 
 
 def test_native_loader_generator_explicit_seed_and_legacy_fallback(
