@@ -135,11 +135,21 @@ class ParquetDatasetV3(ParquetDataset):
 
     @staticmethod
     def _load_metadata(meta_root: Path):
+        # V3 metadata is authoritative: prefer the LeRobot v3 episode
+        # parquet shards over any legacy episodes.jsonl fallback.
+        episode_files = sorted((meta_root / 'episodes').rglob('*.parquet'))
+        episodes = (
+            _load_parquet_records(episode_files)
+            if episode_files else _load_episode_records(meta_root))
         return (_load_stats_records(meta_root), _load_task_mapping(meta_root),
-                _load_episode_records(meta_root))
+                episodes)
 
     def _invalid_start_index(self, index: int, dataset_idx: int,
                              data: Dict[str, Any]) -> bool:
+        # ``task_filter_policy='preserve'`` (official-data adapters) keeps row
+        # identity and delegates to the shared row-preserving assembler.
+        if getattr(self, 'task_filter_policy', 'resample') == 'preserve':
+            return super()._invalid_start_index(index, dataset_idx, data)
         # Keep V3's historical whole-task start selection, including its
         # next-row check when window_start_idx=0. Subtask mode never resamples.
         next_index = index + 1
