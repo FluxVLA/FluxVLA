@@ -70,7 +70,9 @@ class ParquetDataset(Dataset):
                  expected_dataset_version: Optional[str] = None,
                  instruction_source: str = 'task',
                  subtask_prefix: str = 'dense',
-                 cache_dir: Optional[str] = None) -> None:
+                 cache_dir: Optional[str] = None,
+                 task_filter_policy: str = 'resample',
+                 seed_workers_by_dp_rank: bool = False) -> None:
         """Initialize the Parquet dataset.
 
         Args:
@@ -131,6 +133,14 @@ class ParquetDataset(Dataset):
             expected_dataset_version (str, optional): Expected FluxVLA dataset
                 content version. If omitted, no version check is performed so
                 existing local datasets remain usable.
+            task_filter_policy (str): ``resample`` keeps the existing task
+                filtering. ``preserve`` retains row identity and action timing
+                even for task strings named empty/static; used by opt-in
+                official-data adapters, not other model defaults.
+            seed_workers_by_dp_rank (bool): Seed DataLoader workers and the
+                loader generator from the logical data-parallel rank so a
+                dataset keeps one sample trajectory across Native and MCore.
+                Defaults to False (the runner's default worker seeding).
             instruction_source (str): ``'task'`` preserves whole-task training.
                 ``'subtask'`` conditions on the CURRENT annotated segment and
                 clips action/video windows at its exclusive end. Padding has
@@ -168,6 +178,13 @@ class ParquetDataset(Dataset):
         if image_frame_offset < 0:
             raise ValueError('image_frame_offset must be non-negative.')
         self.action_window_size = action_window_size
+        if task_filter_policy not in ('resample', 'preserve'):
+            raise ValueError('task_filter_policy must be resample or preserve')
+        # Opt-in official-data parity: task text must not silently change
+        # row identity. Existing model configs retain their resampling policy.
+        self.task_filter_policy = task_filter_policy
+        # Opt-in data-parallel worker seeding used by parity-checked adapters.
+        self.seed_workers_by_dp_rank = bool(seed_workers_by_dp_rank)
         self.instruction_source = instruction_source
         self.subtask_prefix = subtask_prefix
         self.action_dtype = (None if action_dtype is None else
@@ -244,6 +261,12 @@ class ParquetDataset(Dataset):
         self.supervise_terminal_padding = supervise_terminal_padding
         for transform in transforms:
             self.transforms.append(build_transform_from_cfg(transform))
+        # Transforms that need neighbour rows or reader metadata can opt in
+        # by defining ``bind_dataset(dataset)``.
+        for transform in self.transforms:
+            bind_dataset = getattr(transform, 'bind_dataset', None)
+            if bind_dataset is not None:
+                bind_dataset(self)
 
     @staticmethod
     def _load_info(meta_root: Path) -> Dict:
@@ -384,7 +407,8 @@ class ParquetDataset(Dataset):
         return dataset_idx
 
     def _get_task_name(self, dataset_idx: int, index: int) -> str:
-        return self._resolve_task_description(dataset_idx, self.dataset[index])
+        return self._resolve_task_description(dataset_idx,
+                                              self._window_rows()[index])
 
     def _resolve_task_description(self, dataset_idx: int, data: Dict) -> str:
         task_idx = data['task_index']
@@ -392,9 +416,35 @@ class ParquetDataset(Dataset):
             return 'empty'
         return self.tasks[dataset_idx][task_idx].get('task', 'empty')
 
+    def _window_rows(self):
+        """Read numeric windows without decoding every row's embedded
+        images."""
+        if not hasattr(self, '_window_dataset'):
+            columns = [
+                key for key in ('episode_index', 'task_index', 'task',
+                                'timestamp', self.action_key)
+                if key in self.dataset.column_names
+            ]
+            self._window_dataset = self.dataset.select_columns(
+                list(dict.fromkeys(columns)))
+        return self._window_dataset
+
+    def get_episode_metadata(self, dataset_idx: int,
+                             episode_index: int) -> Dict:
+        """Resolve episode metadata independently of v2/v3 storage layout."""
+        if not hasattr(self, '_episode_metadata'):
+            self._episode_metadata = [{
+                int(record['episode_index']): record
+                for record in records if 'episode_index' in record
+            } for records in self.episodes_by_dataset]
+        return self._episode_metadata[dataset_idx].get(int(episode_index), {})
+
     def _invalid_start_index(self, index: int, dataset_idx: int,
                              data: Dict[str, Any]) -> bool:
-        if self._get_task_name(dataset_idx, index) in ('empty', 'static'):
+        preserve_tasks = (
+            getattr(self, 'task_filter_policy', 'resample') == 'preserve')
+        if (not preserve_tasks and self._get_task_name(dataset_idx, index)
+                in ('empty', 'static')):
             return True
 
         if self.require_full_window:
@@ -419,20 +469,20 @@ class ParquetDataset(Dataset):
         if not self._same_episode_and_dataset(first_action_index, dataset_idx,
                                               data):
             return True
-        return self._get_task_name(dataset_idx,
-                                   first_action_index) in ('empty', 'static')
+        return (not preserve_tasks and self._get_task_name(
+            dataset_idx, first_action_index) in ('empty', 'static'))
 
     def _same_episode_and_dataset(self, index: int, dataset_idx: int,
                                   data: Dict[str, Any]) -> bool:
         return (index < len(self.dataset) and data['episode_index']
-                == self.dataset[index]['episode_index']
+                == self._window_rows()[index]['episode_index']
                 and self._get_dataset_index(index) == dataset_idx)
 
     def _stack_actions(self, actions) -> np.ndarray:
         """Assemble an action window using the configured source dtype."""
         return np.array(actions, dtype=self.action_dtype)
 
-    def __getitem__(self, index, dataset_statistics):
+    def __getitem__(self, index, dataset_statistics=None):
         if getattr(self, 'instruction_source', 'task') == 'subtask':
             return self._getitem_subtask(index, dataset_statistics)
         index = self._resolve_index(index)
@@ -446,6 +496,9 @@ class ParquetDataset(Dataset):
             dataset_idx = self._get_dataset_index(index)
         actions = list()
         action_masks = list()
+        window_rows = self._window_rows()
+        preserve_tasks = (
+            getattr(self, 'task_filter_policy', 'resample') == 'preserve')
         window_idx = self.window_start_idx
         while len(actions) < self.action_window_size:
             action_index = index + window_idx
@@ -454,21 +507,23 @@ class ParquetDataset(Dataset):
             action_task = (
                 self._get_task_name(dataset_idx, action_index)
                 if valid_window_index else None)
-            if valid_window_index and action_task not in ('empty', 'static'):
+            keep_task = (
+                preserve_tasks or action_task not in ('empty', 'static'))
+            if valid_window_index and keep_task:
                 if self.use_delta:
-                    actions.append((
-                        np.array(self.dataset[action_index][self.action_key]) -
-                        np.array(self.dataset[action_index -
+                    actions.append(
+                        (np.array(window_rows[action_index][self.action_key]) -
+                         np.array(window_rows[action_index -
                                               1][self.action_key])).tolist())
                 else:
-                    actions.append(self.dataset[action_index][self.action_key])
+                    actions.append(window_rows[action_index][self.action_key])
                 action_masks.append(1)
-            elif action_task == 'empty':
+            elif not preserve_tasks and action_task == 'empty':
                 for _ in range(self.action_window_size - len(actions)):
                     actions.append(actions[-1])
                     action_masks.append(0)
                 break
-            elif action_task == 'static':
+            elif not preserve_tasks and action_task == 'static':
                 window_idx += 1
                 continue
             else:
@@ -508,7 +563,7 @@ class ParquetDataset(Dataset):
             self._resolve_task_description(dataset_idx, data),
             dataset_statistics)
 
-    def _getitem_subtask(self, index, dataset_statistics):
+    def _getitem_subtask(self, index, dataset_statistics=None):
         """Sample a current segment, independent of metadata file format."""
         index = self._resolve_index(index)
         data = self.dataset[index]
@@ -579,11 +634,18 @@ class ParquetDataset(Dataset):
                                       action_masks, segment.name,
                                       dataset_statistics)
 
-    def _transform_sample(self, data, index, dataset_idx, actions,
-                          action_masks, task_description, dataset_statistics):
+    def _transform_sample(self,
+                          data,
+                          index,
+                          dataset_idx,
+                          actions,
+                          action_masks,
+                          task_description,
+                          dataset_statistics=None):
         """Finalize both instruction modes before prompt/token transforms."""
         data['info'] = self.info[dataset_idx]
-        data['stats'] = dataset_statistics[self.statistic_name]
+        data['stats'] = ({} if dataset_statistics is None else
+                         dataset_statistics[self.statistic_name])
         data['actions'] = self._stack_actions(actions)
         data['action_masks'] = np.array(action_masks, dtype=np.float32)
         if self.expose_index:
