@@ -25,6 +25,9 @@ the latest tag, together with this changelog's documentation additions.
 - PI0.5 training through the native Megatron-Core backend, including the
   PI0.5 MCore recipe/model/data implementation and native-versus-MCore
   alignment tooling.
+- Native LingBot-VLA-v2 support: the FluxVLA-owned model core, online
+  LeRobot Parquet datasets/transforms, teacher-cache dataset, FSDP2/Muon
+  optimizer support, configs and alignment tools.
 
 ### Changed
 

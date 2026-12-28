@@ -209,6 +209,18 @@ def test_optimizer_trace_continues_from_checkpoint_iteration():
     assert '**optimizer_state' in optimizer_trace
 
 
+def test_lingbot_alignment_harness_matches_mcore_adam_betas():
+    harness = (ROOT / 'tools/lingbot_backend_alignment.py').read_text()
+
+    assert ('parser.add_argument("--adam-beta1", type=float, default=0.9)'
+            in harness)
+    assert ('parser.add_argument("--adam-beta2", type=float, default=0.95)'
+            in harness)
+    assert 'betas=(args.adam_beta1, args.adam_beta2)' in harness
+    assert '"adam_beta1": args.adam_beta1' in harness
+    assert '"adam_beta2": args.adam_beta2' in harness
+
+
 def test_grad_norm_input_trace_captures_real_backend_orders():
     diagnostics = (ROOT / 'fluxvla/mcore/diagnostics.py').read_text()
     fsdp_runner = (ROOT /
