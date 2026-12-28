@@ -22,6 +22,9 @@ the latest tag, together with this changelog's documentation additions.
 - FluxVLA-specific GitHub issue forms for bug reports and feature requests,
   contribution and validation guidance, a code of conduct with private reporting
   contacts, and a versioned project changelog.
+- PI0.5 training through the native Megatron-Core backend, including the
+  PI0.5 MCore recipe/model/data implementation and native-versus-MCore
+  alignment tooling.
 
 ### Changed
 

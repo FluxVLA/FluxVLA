@@ -62,3 +62,13 @@ def test_launcher_reuses_contract_for_a_second_model(monkeypatch):
     assert captured['kwargs']['args_defaults'] == {
         'dataloader_type': 'external'
     }
+
+
+def test_pi05_recipe_declares_all_native_callbacks():
+    from fluxvla.mcore.pi05.recipe import PI05_SPEC
+
+    assert PI05_SPEC.name == 'pi05'
+    assert PI05_SPEC.model_provider.__module__.endswith('pi05.provider')
+    assert PI05_SPEC.dataset_provider.__module__.endswith('pi05.recipe')
+    assert PI05_SPEC.forward_step.__module__.endswith('pi05.forward_step')
+    assert PI05_SPEC.args_provider.__module__.endswith('pi05.provider')

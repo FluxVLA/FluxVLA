@@ -9,7 +9,9 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any, Mapping
 
-RECIPE_MODULES: Mapping[str, tuple[str, str]] = {}
+RECIPE_MODULES: Mapping[str, tuple[str, str]] = {
+    'pi05': ('fluxvla.mcore.pi05.recipe', 'PI05_SPEC'),
+}
 
 
 def available_mcore_recipes() -> tuple[str, ...]:

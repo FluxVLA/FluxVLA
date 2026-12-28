@@ -47,6 +47,13 @@ def test_optimizer_id_mapping_rejects_group_size_mismatch():
         _optimizer_id_to_model_parameter(optimizer, state_dict)
 
 
+def test_pi05_recipe_installs_checkpoint_adapter_before_training_hooks():
+    from fluxvla.mcore.pi05.recipe import PI05_SPEC
+
+    names = [hook.__name__ for hook in PI05_SPEC.setup_hooks]
+    assert names[0] == 'install_mixed_precision_optimizer_checkpoint_adapter'
+
+
 def test_checkpoint_adapter_restores_numpy_product_alias(monkeypatch):
     import numpy as np
 
