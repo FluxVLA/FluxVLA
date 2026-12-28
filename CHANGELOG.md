@@ -29,6 +29,11 @@ the latest tag, together with this changelog's documentation additions.
   `check_bf16_supported`, updating utility exports and training runner calls
   without changing hardware detection behavior. External callers must update
   imports of the old name.
+- Native Megatron-Core training now runs through a single entry point: pass a
+  recipe config to `scripts/train_mcore.sh <config>` (extra Megatron arguments
+  are forwarded), where the config selects the recipe through
+  `MegatronTrainRunner`. `WORK_DIR` selects the output directory and configs
+  opt into Megatron checkpoints with `mcore_save: true`.
 
 ### Removed
 
