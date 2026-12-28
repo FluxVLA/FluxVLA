@@ -15,7 +15,6 @@
 
 import time
 
-import numpy as np
 import torch
 
 from ..utils import initialize_overwatch
@@ -31,7 +30,6 @@ class RebotDualRTCInferenceRunner(RebotDualInferenceRunner):
 
     def __init__(self, rtc_config=None, *args, **kwargs):
         self.rtc_config = rtc_config or {}
-        self._rtc_action_scale = None
         super().__init__(*args, **kwargs)
 
         method = self.rtc_config.get('method', 'prefix')
@@ -57,37 +55,6 @@ class RebotDualRTCInferenceRunner(RebotDualInferenceRunner):
         with mode_context():
             while not rospy.is_shutdown():
                 self._run_episode(initial_instruction)
-
-    def _rebase_prefix(self, remaining, previous_state, current_state):
-        """Preserve absolute targets when relative actions change anchor."""
-        denormalizer = self.denormalize_action
-        mask = getattr(denormalizer, 'delta_action_mask', None)
-        if mask is None or not np.any(mask):
-            return remaining
-        if getattr(denormalizer, 'clip_normalized_action', False):
-            raise ValueError('RTC delta rebasing requires unclipped action '
-                             'denormalization')
-
-        if self._rtc_action_scale is None:
-            probes = np.stack((np.zeros(remaining.shape[-1], dtype=np.float32),
-                               np.ones(remaining.shape[-1], dtype=np.float32)))
-            decoded = denormalizer(
-                dict(action=probes[None], state=np.zeros_like(previous_state)))
-            scale = decoded[1] - decoded[0]
-            if not np.all(np.isfinite(scale[mask])) or np.any(
-                    scale[mask] == 0):
-                raise ValueError('RTC delta-action scales must be finite and '
-                                 'nonzero')
-            self._rtc_action_scale = scale
-
-        shift = np.asarray(previous_state) - np.asarray(current_state)
-        permutation = getattr(denormalizer, 'state_permutation', None)
-        if permutation is not None:
-            shift = shift[permutation]
-        indices = np.flatnonzero(mask)
-        rebased = remaining.copy()
-        rebased[:, indices] += shift[indices] / self._rtc_action_scale[indices]
-        return rebased
 
     def _predict_action(self, inputs):
         """Inject the remaining previous actions into the model inputs."""

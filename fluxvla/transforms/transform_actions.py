@@ -465,6 +465,8 @@ class OpenPIAlohaActionPostprocess:
         self.action_dim = action_dim
         self.adapt_to_pi = adapt_to_pi
         self.use_delta_joint_actions = use_delta_joint_actions
+        self.delta_action_mask = (
+            _ALOHA_DELTA_MASK if use_delta_joint_actions else None)
         self.gripper_input_range = _validate_range(gripper_input_range,
                                                    'gripper_input_range')
         self.gripper_output_range = _validate_range(gripper_output_range,
