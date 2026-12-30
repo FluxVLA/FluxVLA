@@ -128,6 +128,7 @@ def build_image_transformations(
     color_jitter_params,
     shortest_image_edge,
     crop_fraction,
+    letterbox=True,
 ):
     fraction = crop_fraction
     if fraction is None:
@@ -135,8 +136,7 @@ def build_image_transformations(
     max_size = (
         shortest_image_edge
         if shortest_image_edge is not None else image_target_size[0])
-    train_ops = [
-        LetterBoxPad(),
+    train_ops = ([LetterBoxPad()] if letterbox else []) + [
         A.SmallestMaxSize(max_size=max_size, interpolation=cv2.INTER_AREA),
         FractionalRandomCrop(crop_fraction=fraction),
         A.SmallestMaxSize(max_size=max_size, interpolation=cv2.INTER_AREA),
@@ -145,8 +145,7 @@ def build_image_transformations(
         train_ops.append(A.Rotate(limit=random_rotation_angle, p=1.0))
     if color_jitter_params is not None:
         train_ops.append(A.ColorJitter(**color_jitter_params, p=1.0))
-    eval_transform = A.Compose([
-        LetterBoxPad(),
+    eval_transform = A.Compose(([LetterBoxPad()] if letterbox else []) + [
         A.SmallestMaxSize(max_size=max_size, interpolation=cv2.INTER_AREA),
         FractionalCenterCrop(crop_fraction=fraction),
         A.SmallestMaxSize(max_size=max_size, interpolation=cv2.INTER_AREA),

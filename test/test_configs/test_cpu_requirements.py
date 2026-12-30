@@ -46,3 +46,13 @@ def test_cpu_manifest_references_existing_test_paths():
         if not (ROOT / entry.split('::', 1)[0]).exists()
     ]
     assert not missing, f'Missing CPU test paths: {missing}'
+
+
+def test_cpu_argument_file_contains_no_empty_pytest_paths():
+    # argparse preserves blank argument-file lines as empty paths; pytest then
+    # collects the entire repository instead of the intended CPU selection.
+    import argparse
+    parser = argparse.ArgumentParser(fromfile_prefix_chars='@')
+    _, paths = parser.parse_known_args(
+        ['@' + str(ROOT / 'test/cpu-tests.txt')])
+    assert paths and all(paths)

@@ -591,3 +591,104 @@ class DenormalizeLiberoFramewiseRot6DAction:
         if self.gripper_binarize:
             action[..., -1] = np.where(action[..., -1] > 0.5, 1.0, -1.0)
         return action
+
+
+@TRANSFORMS.register_module()
+class DenormalizeDroidJointActions:
+    """Decode each DROID horizon row against the same raw joint observation."""
+
+    def __init__(self, norm_stats, statistic_name='robolab_droid'):
+        self.denormalizer = DenormalizeLiberoAction(
+            norm_stats,
+            action_dim=8,
+            norm_type='min_max',
+            normalize_gripper_action=False,
+            invert_gripper_action=False,
+            clip_normalized_action=True)
+        self.norm_stats = self.denormalizer.norm_stats
+        self.statistic_name = statistic_name
+        fields = self.norm_stats[statistic_name]['action']
+        columns = [10, 11, 12, 13, 14, 15, 16, 9]
+        self.bounds = {}
+        for key in ('min', 'max'):
+            bounds = np.asarray(fields[key])
+            if (bounds.shape != (40, 17) or not np.isfinite(bounds).all()):
+                raise ValueError(
+                    f'DROID action {key} must have shape (40, 17)')
+            self.bounds[key] = bounds[:, columns]
+        if np.any(self.bounds['min'] > self.bounds['max']):
+            raise ValueError('DROID action min must not exceed max')
+        self.absolute = AbsoluteActions(mask=[True] * 7 + [False])
+
+    @staticmethod
+    def validate_raw_actions(actions):
+        actions = np.asarray(actions)
+        shape = actions.shape[1:] if actions.ndim == 3 and actions.shape[
+            0] == 1 else actions.shape
+        if (shape not in ((40, 17), (40, 132)) or actions.ndim not in (2, 3)
+                or actions.dtype.kind not in 'fiu'
+                or not np.isfinite(actions).all()):
+            raise ValueError('DROID expects finite 40x17 or 40x132 actions '
+                             'with optional batch size 1')
+
+    def __call__(self, sample):
+        actions = np.asarray(sample['action'])
+        state = np.asarray(sample['state'])
+        if (actions.ndim != 2 or actions.shape[0] != 40
+                or actions.shape[1] not in (17, 132)
+                or actions.dtype.kind not in 'fiu'
+                or not np.isfinite(actions).all()):
+            raise ValueError('DROID expects finite 40x17 or 40x132 actions')
+        if (state.shape != (8, ) or state.dtype.kind not in 'fiu'
+                or not np.isfinite(state).all()):
+            raise ValueError('DROID requires the raw seven joints and gripper')
+        selected = np.concatenate((actions[:, 10:17], actions[:, 9:10]),
+                                  axis=1)
+        values = self.denormalizer._denormalize_min_max(selected, self.bounds)
+        command = self.absolute({
+            'actions': values,
+            'states': state
+        })['actions']
+        command = command.astype(np.float32)
+        if not np.isfinite(command).all():
+            raise ValueError('Nonfinite DROID environment actions')
+        command[:, -1] = command[:, -1] > 0.5
+        return {'action': command}
+
+
+@TRANSFORMS.register_module()
+class PrepareDroidRelativeActions:
+    """Convert absolute DROID H40 targets to state-relative targets."""
+
+    @staticmethod
+    def _rotation(rows):
+        rows = np.asarray(rows, dtype=np.float64).reshape(-1, 2, 3)
+        first = rows[:, 0]
+        second = rows[:, 1]
+        first_norm = np.linalg.norm(first, axis=1, keepdims=True)
+        if np.any(first_norm == 0):
+            raise ValueError('Invalid first DROID rotation row')
+        first = first / first_norm
+        second = second - (first * second).sum(axis=1, keepdims=True) * first
+        second_norm = np.linalg.norm(second, axis=1, keepdims=True)
+        if np.any(second_norm == 0):
+            raise ValueError('Invalid second DROID rotation row')
+        second = second / second_norm
+        return np.stack([first, second, np.cross(first, second)], axis=1)
+
+    def __call__(self, sample):
+        state = np.asarray(sample['states'])
+        actions = np.asarray(sample['actions'])
+        if state.shape not in ((17, ), (1, 17)):
+            raise ValueError('DROID requires one 17D reference state')
+        state = state.reshape(17)
+        if (actions.shape != (40, 17) or not np.isfinite(actions).all()
+                or not np.isfinite(state).all()):
+            raise ValueError('DROID requires finite state and 40x17 actions')
+        ref = self._rotation(state[3:9])[0]
+        rotations = ref.T @ self._rotation(actions[:, 3:9])
+        relative = actions.copy()
+        relative[:, :3] = (actions[:, :3] - state[:3]) @ ref
+        relative[:, 3:9] = rotations[:, :2].reshape(-1, 6)
+        relative[:, 10:] -= state[10:]
+        return dict(sample, actions=relative)

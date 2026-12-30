@@ -667,6 +667,26 @@ class DistributedRepeatingDataset(IterableDataset):
         worker_batches = rank_batches[worker_id::num_workers]
         return worker_batches.reshape(-1).tolist()
 
+    def _set_inner_sample_epoch(self, epoch: int) -> None:
+        """Forward the iteration epoch to datasets that opt in.
+
+        Datasets can implement ``set_sample_epoch`` to make sample choices
+        depend on the current iteration epoch.
+        """
+        if self.is_grouped:
+            datasets = [
+                dataset for group in self.grouped_datasets.values()
+                for dataset in group
+            ]
+        elif self.is_list:
+            datasets = self.datasets
+        else:
+            datasets = [self.dataset]
+        for dataset in datasets:
+            set_sample_epoch = getattr(dataset, 'set_sample_epoch', None)
+            if callable(set_sample_epoch):
+                set_sample_epoch(epoch)
+
     def __iter__(self) -> Iterator:
         # Incorporate DataLoader worker info so data is split across both
         # distributed processes and per-process DataLoader workers.
@@ -689,6 +709,7 @@ class DistributedRepeatingDataset(IterableDataset):
                 epoch = self._epoch
             if runner_epoch < 0 and self.reshuffle_each_epoch:
                 self._epoch += 1
+            self._set_inner_sample_epoch(epoch)
 
             if self._sharding_strategy == 'round_robin':
                 indices = self._get_round_robin_indices(epoch)

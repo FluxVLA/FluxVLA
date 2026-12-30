@@ -1,11 +1,19 @@
 # Copyright 2026 Limx Dynamics
 """Real CPU action transformers: loss arithmetic, gradients and inference."""
 
+import copy
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
 from fluxvla.engines import build_head_from_cfg
 from fluxvla.models.blocks.cross_attention_dit import DiT
+from fluxvla.models.heads.groot_n17_action_head import GrootN17ActionHead
+from fluxvla.models.vlas.groot_n17_vla import GrootN17VLA
+from fluxvla.optimizers.lr_scheduler_policies import \
+    ConstantCosineDecayScheduler
 
 
 def _assert_gradients(module):
@@ -195,3 +203,164 @@ def test_tiny_flow_head_seeded_inference_and_prefix(with_prefix):
     if with_prefix:
         torch.testing.assert_close(
             first[:, :1], previous[:, :1], rtol=0, atol=0)
+
+
+def droid_tiny_head():
+    cfg = copy.deepcopy(GrootN17VLA.DEFAULT_MODEL_CONFIG)
+    cfg.update(
+        hidden_size=32,
+        input_embedding_dim=32,
+        backbone_embedding_dim=32,
+        use_flash_attention=False,
+        max_seq_len=64,
+        load_bf16=False,
+        state_dropout_prob=0.0,
+        reproject_vision=False)
+    cfg['diffusion_model_cfg'].update(
+        cross_attention_dim=32,
+        num_attention_heads=2,
+        attention_head_dim=16,
+        num_layers=4,
+        output_dim=32)
+    cfg['vl_self_attention_cfg'].update(
+        num_attention_heads=2, attention_head_dim=16, num_layers=1)
+    weights = [1.] * 132
+    for i in (2, 9, 11, 13):
+        weights[i] = 2.
+    shell = GrootN17VLA(
+        model_config=cfg,
+        model_path=None,
+        load_metadata=False,
+        vlm_backbone=dict(type='GrootN17Qwen3Backbone'),
+        vla_head=dict(type='GrootN17ActionHead'))
+    return GrootN17ActionHead(
+        shell._native_n17_config(), action_loss_weights=weights)
+
+
+def test_schedule_consumes_constant_then_cosine_and_restores():
+    param = torch.nn.Parameter(torch.ones(1))
+    optimizer = torch.optim.AdamW([param], lr=3e-5)
+    policy = ConstantCosineDecayScheduler(80000)
+    scheduler = policy.build_scheduler(
+        SimpleNamespace(num_training_steps=100000), optimizer)
+    for step, expected in [(0, 3e-5), (80000, 3e-5), (90000, 1.5e-5),
+                           (100000, 0)]:
+        assert scheduler.lr_lambdas[0](step) * 3e-5 == pytest.approx(expected)
+    scheduler.last_epoch = 90000
+    saved = scheduler.state_dict()
+    restored = policy.build_scheduler(
+        SimpleNamespace(num_training_steps=100000), optimizer)
+    restored.load_state_dict(saved)
+    assert restored.state_dict() == scheduler.state_dict()
+
+
+def test_constant_cosine_decay_supports_explicit_decay_steps():
+    param = torch.nn.Parameter(torch.ones(1))
+    optimizer = torch.optim.AdamW([param], lr=3e-5)
+    policy = ConstantCosineDecayScheduler(80000, decay_steps=100000)
+    scheduler = policy.build_scheduler(
+        SimpleNamespace(num_training_steps=70000), optimizer)
+    for step, expected in [(0, 3e-5), (70000, 3e-5), (80000, 3e-5),
+                           (90000, 1.5e-5), (100000, 0)]:
+        assert scheduler.lr_lambdas[0](step) * 3e-5 == pytest.approx(expected)
+    with pytest.raises(ValueError, match='decay_steps must be positive'):
+        ConstantCosineDecayScheduler(0, decay_steps=0)
+    with pytest.raises(ValueError, match='stable_steps must be in'):
+        ConstantCosineDecayScheduler(
+            80000, decay_steps=70000).build_scheduler(
+                SimpleNamespace(num_training_steps=100000), optimizer)
+
+
+def droid_head_batch():
+    actions = torch.zeros(1, 40, 132)
+    masks = torch.zeros_like(actions)
+    masks[..., :17] = 1
+    return dict(
+        input_features=torch.randn(1, 4, 32),
+        states=torch.randn(1, 1, 132),
+        attention_mask=torch.ones(1, 4, dtype=torch.bool),
+        image_mask=torch.tensor([[1, 1, 0, 0]], dtype=torch.bool),
+        embodiment_ids=torch.tensor([24]),
+        actions=actions,
+        action_masks=masks)
+
+
+def test_unit_error_weighted_loss_and_gradients_ignore_115_padding_dims(
+        monkeypatch):
+    head = droid_tiny_head().eval()
+
+    class Decoder(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.value = torch.nn.Parameter(torch.ones(132))
+
+        def forward(self, features, embodiment_ids):
+            return self.value.expand(features.shape[0], features.shape[1], 132)
+
+    head.action_decoder = Decoder()
+    batch = droid_head_batch()
+    monkeypatch.setattr(torch, 'randn',
+                        lambda shape, **kw: torch.zeros(shape, **kw))
+    result = head(**batch)
+    assert result['loss'].item() == pytest.approx(21 / 17)
+    result['loss'].backward()
+    gradient = head.action_decoder.value.grad
+    np.testing.assert_allclose(
+        gradient[:17].numpy(),
+        np.array([2 if i in (2, 9, 11, 13) else 1
+                  for i in range(17)]) * 2 / 17)
+    assert torch.count_nonzero(gradient[17:]) == 0
+
+
+def test_real_droid_tiny_head_optimizer_save_and_restore_next_update(tmp_path):
+    head = droid_tiny_head().train()
+    optimizer = torch.optim.AdamW(
+        head.parameters(), lr=3e-5, weight_decay=1e-5)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.)
+    batch = droid_head_batch()
+    before = {key: p.detach().clone() for key, p in head.named_parameters()}
+    loss = head(**batch)['loss']
+    assert torch.isfinite(loss)
+    loss.backward()
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad()
+    assert any(not torch.equal(before[key], p)
+               for key, p in head.named_parameters())
+    checkpoint = dict(
+        model=head.state_dict(),
+        optimizer=optimizer.state_dict(),
+        scheduler=scheduler.state_dict(),
+        rng=torch.get_rng_state())
+    path = tmp_path / 'training.pt'
+    torch.save(checkpoint, path)
+    restored = droid_tiny_head().train()
+    restored_optimizer = torch.optim.AdamW(
+        restored.parameters(), lr=3e-5, weight_decay=1e-5)
+    restored_scheduler = torch.optim.lr_scheduler.LambdaLR(
+        restored_optimizer, lambda step: 1.)
+    state = torch.load(path, weights_only=True)
+    restored.load_state_dict(state['model'], strict=True)
+    restored_optimizer.load_state_dict(state['optimizer'])
+    restored_scheduler.load_state_dict(state['scheduler'])
+    values = []
+    for model, opt, sched in ((head, optimizer, scheduler),
+                              (restored, restored_optimizer,
+                               restored_scheduler)):
+        torch.set_rng_state(state['rng'])
+        value = model(**batch)['loss']
+        values.append(value.detach())
+        value.backward()
+        opt.step()
+        sched.step()
+        opt.zero_grad()
+    torch.testing.assert_close(values[0], values[1], rtol=0, atol=0)
+    for key, value in head.state_dict().items():
+        torch.testing.assert_close(
+            value, restored.state_dict()[key], rtol=0, atol=0)
+    for original, copied in zip(optimizer.state.values(),
+                                restored_optimizer.state.values()):
+        for key, value in original.items():
+            torch.testing.assert_close(value, copied[key], rtol=0, atol=0)
+    assert scheduler.state_dict() == restored_scheduler.state_dict()

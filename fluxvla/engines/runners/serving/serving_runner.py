@@ -78,10 +78,17 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
                  expected_unnorm_key: str = '',
                  policy: Mapping[str, Any] | None = None,
                  observation_adapter: Mapping[str, Any] | None = None,
-                 policy_execution: str = 'episode') -> None:
+                 policy_execution: str = 'episode',
+                 sampling_mode: str = 'legacy_episode',
+                 process_seed: int = 0) -> None:
         _validate_policy_execution(policy, observation_adapter,
                                    policy_execution)
         self.policy_execution = policy_execution
+        if sampling_mode not in ('legacy_episode', 'process_noise_stream_v1'):
+            raise ValueError(f'Unsupported sampling mode: {sampling_mode}')
+        if type(process_seed) is not int or not 0 <= process_seed < 2**32:
+            raise ValueError('process_seed must be a 32-bit unsigned integer')
+        self.sampling_mode = sampling_mode
         if not callable(dataset):
             raise TypeError('FluxVLA server dataset must be callable')
         if (not model_outputs_environment_actions
@@ -148,6 +155,9 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         if (policy_execution == 'per_request' and not getattr(
                 self.policy, 'supports_per_request_inference', False)):
             raise ValueError('Policy does not support per-request inference')
+
+        if self.sampling_mode == 'process_noise_stream_v1':
+            self._seed_policy_rngs(process_seed)
 
     def predict_action(
             self, observation: Mapping[str, Any], unnorm_key: str,
@@ -318,7 +328,8 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
                 f'Request unnorm_key {unnorm_key!r} does not match the '
                 f'configured key {self.expected_unnorm_key!r}')
         unnorm_key = unnorm_key or self.expected_unnorm_key
-        self._seed_policy_rngs(policy_seed)
+        if self.sampling_mode == 'legacy_episode':
+            self._seed_policy_rngs(policy_seed)
         result = self.dataset(dict(observation))
         batch = result[0] if isinstance(result, tuple) else result
         if not isinstance(batch, Mapping):
@@ -329,7 +340,10 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         batch['reset_history'] = True
         if unnorm_key:
             batch['unnorm_key'] = unnorm_key
-        batch['seed'] = int(policy_seed)
+        if self.sampling_mode == 'legacy_episode':
+            batch['seed'] = int(policy_seed)
+        else:
+            batch.pop('seed', None)
         batch = self._move_to_device(batch)
 
         if self.device.type == 'cuda':
@@ -343,8 +357,11 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         request_context = {}
         raw_state = getattr(self.dataset, 'last_raw_state', None)
         if raw_state is not None:
+            preserve_dtype = getattr(self.denormalize_action,
+                                     'preserve_intermediate_dtype', False)
+            dtype = None if preserve_dtype else np.float32
             request_context['state'] = np.asarray(
-                raw_state, dtype=np.float32).copy()
+                raw_state, dtype=dtype).copy()
         elif observation.get('states') is not None:
             request_context['state'] = observation['states']
         actions = self._to_environment_actions(
@@ -376,6 +393,11 @@ class FluxVLAServingRunner(PolicyRunnerMixin):
         raw_array = self._as_numpy(raw_actions)
         if self.model_outputs_environment_actions:
             return self._canonicalize_actions(raw_array)
+
+        validate_raw = getattr(self.denormalize_action, 'validate_raw_actions',
+                               None)
+        if callable(validate_raw):
+            validate_raw(raw_array)
 
         context = dict(self.denormalize_context)
         context.update(request_context or {})
@@ -509,14 +531,28 @@ def build_serving_runner_from_config(
     resolved_ckpt = resolve_checkpoint_path(
         ckpt_path or server_cfg.get('ckpt_path')
         or section_cfg.get('ckpt_path'))
-    stats_path = resolve_statistics_path(
-        server_cfg.get('norm_stats_path'), resolved_ckpt)
+    loader = server_cfg.get('checkpoint_loader', 'fluxvla')
+    if loader not in {'fluxvla', 'model_pretrained'}:
+        raise ValueError(f'Unsupported checkpoint_loader: {loader}')
+    stats_transform = server_cfg.get('statistics_transform')
+    stats_source = server_cfg.get('norm_stats_path')
+    model_statistics = (
+        loader == 'model_pretrained' and stats_transform is not None
+        and stats_source is None)
+    inline_stats = dataset_cfg.get('norm_stats')
+    if model_statistics:
+        statistics = None
+    elif stats_source is None and isinstance(inline_stats, Mapping):
+        statistics = copy.deepcopy(inline_stats)
+    else:
+        statistics = resolve_statistics_path(stats_source, resolved_ckpt)
     model_outputs_environment_actions = server_cfg.get(
         'model_outputs_environment_actions', False)
-    if not model_outputs_environment_actions and stats_path is None:
+    if (not model_outputs_environment_actions and statistics is None
+            and not model_statistics):
         raise FileNotFoundError(
-            'dataset_statistics.json is required to prove the action unit '
-            'contract')
+            'Inline statistics or dataset_statistics.json are required '
+            'to prove the action unit contract')
 
     from fluxvla.engines import (build_dataset_from_cfg,
                                  build_transform_from_cfg, build_vla_from_cfg)
@@ -528,22 +564,37 @@ def build_serving_runner_from_config(
     if model_cfg is _MISSING:
         raise KeyError('FluxVLA config must define `model` or '
                        '`inference_model`')
+    if loader == 'model_pretrained':
+        model_cfg = dict(
+            model_cfg,
+            model_path=str(resolved_ckpt),
+            load_metadata=True,
+            load_pretrained_weights=True)
     vla = build_vla_from_cfg(model_cfg)
     checkpoint_model_cfg = config_get(cfg, 'model', model_cfg)
-    load_checkpoint(
-        vla,
-        resolved_ckpt,
-        name_mapping=config_get(checkpoint_model_cfg, 'name_mapping'),
-    )
-    if stats_path is not None:
-        with stats_path.open('r', encoding='utf-8') as stream:
+    if loader == 'model_pretrained':
+        vla.from_pretrained()
+    else:
+        load_checkpoint(
+            vla,
+            resolved_ckpt,
+            name_mapping=config_get(checkpoint_model_cfg, 'name_mapping'))
+    if isinstance(statistics, Mapping):
+        vla.norm_stats = copy.deepcopy(statistics)
+    elif statistics is not None:
+        with statistics.open('r', encoding='utf-8') as stream:
             vla.norm_stats = json.load(stream)
+
+    if stats_transform is not None:
+        source = vla.statistics if model_statistics else vla.norm_stats
+        statistics = build_transform_from_cfg(stats_transform)(source)
+        vla.norm_stats = copy.deepcopy(statistics)
 
     prepare_dataset_config(
         dataset_cfg=dataset_cfg,
         section_cfg=section_cfg,
         transport=transport,
-        stats_path=stats_path,
+        stats_path=statistics,
         model_root=resolved_ckpt.parent.parent,
     )
     dataset = build_dataset_from_cfg(dataset_cfg)
@@ -558,7 +609,9 @@ def build_serving_runner_from_config(
             require_mapping(
                 section_cfg.get('denormalize_action', _MISSING),
                 f'config.{section_name}.denormalize_action'))
-        denorm_cfg['norm_stats'] = str(stats_path)
+        denorm_cfg['norm_stats'] = (
+            copy.deepcopy(statistics)
+            if isinstance(statistics, Mapping) else str(statistics))
         denormalize_action = build_transform_from_cfg(denorm_cfg)
         prepare_denormalize_context(denormalize_context, denorm_cfg,
                                     section_cfg, transport)
@@ -708,9 +761,12 @@ def load_checkpoint(vla: Any,
 
 def prepare_dataset_config(dataset_cfg: dict, section_cfg: Mapping[str, Any],
                            transport: Mapping[str, Any],
-                           stats_path: Path | None, model_root: Path) -> None:
+                           stats_path: Path | Mapping | None,
+                           model_root: Path) -> None:
     if stats_path is not None:
-        dataset_cfg['norm_stats'] = str(stats_path)
+        dataset_cfg['norm_stats'] = (
+            copy.deepcopy(stats_path)
+            if isinstance(stats_path, Mapping) else str(stats_path))
     dataset_type = dataset_cfg.get('type', '')
     dataset_type_name = (
         dataset_type if isinstance(dataset_type, str) else getattr(

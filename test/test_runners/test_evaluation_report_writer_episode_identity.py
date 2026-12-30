@@ -1,7 +1,10 @@
+import json
+from pathlib import Path
+
 from fluxvla.engines.runners.serving import evaluation_report_writer
 
 
-def _started_report_writer(tmp_path):
+def _started_report_writer(tmp_path, benchmark='robodojo'):
     report_writer = evaluation_report_writer.FluxVLAEvaluationReportWriter(
         result_root=tmp_path,
         config_path=tmp_path / 'config.py',
@@ -9,9 +12,9 @@ def _started_report_writer(tmp_path):
         eval_config={
             'model_family': 'pi05',
             'num_trials_per_task': 1,
-            'task_suite_name': 'robodojo',
+            'task_suite_name': benchmark,
         },
-        report_kind='robodojo',
+        report_kind=benchmark,
         logger=lambda message: None,
     )
     task = {
@@ -19,7 +22,7 @@ def _started_report_writer(tmp_path):
         'task_index': 0,
         'description': 'Pick',
         'metadata': {
-            'benchmark': 'robodojo',
+            'benchmark': benchmark,
         },
     }
     run_start = dict(
@@ -97,3 +100,62 @@ def test_report_writer_accepts_retried_episode_identity(tmp_path):
     )
 
     assert response['accepted'] is True
+
+
+def test_robolab_report_counts_only_native_results(tmp_path):
+    for native_frozen in (False, True):
+        report = _started_report_writer(
+            tmp_path / str(native_frozen), benchmark='robolab')
+
+        def send(sequence, event, payload):
+            return report.process_event(
+                event,
+                request_id=f'request-{sequence}',
+                run_session_id='session',
+                sequence=sequence,
+                payload=payload)
+
+        episode = _episode_start_payload(0)
+        assert send(2, 'episode_start', episode)['accepted']
+        result = dict(
+            episode,
+            success=native_frozen,
+            episode_return=0.0,
+            steps=10,
+            duration_s=1.0,
+            termination_reason='terminated',
+            model_calls=1,
+            completed_episodes=1,
+            total_episodes=1,
+            info=dict(
+                native_frozen=native_frozen,
+                native_result=({
+                    'success': True,
+                    'step': 10
+                } if native_frozen else {})))
+        if native_frozen:
+            assert not send(3, 'episode_end', dict(result,
+                                                   success=False))['accepted']
+        response = report.process_event(
+            'episode_end',
+            request_id='valid-result',
+            run_session_id='session',
+            sequence=3,
+            payload=result)
+        assert response['accepted'], response
+        response = send(
+            4, 'run_end',
+            dict(
+                status='finished',
+                completed_episodes=1,
+                total_episodes=1,
+                finished_at='2026-10-10T00:00:01+00:00',
+                duration_s=1.0))
+        assert response['accepted'], response
+        summary = json.loads(Path(response['summary_path']).read_text())
+        assert summary['suite_stats']['robolab']['total_trials'] == int(
+            native_frozen)
+        assert summary['suite_stats']['robolab']['total_successes'] == int(
+            native_frozen)
+        assert summary['overall']['unscored_episodes'] == int(
+            not native_frozen)

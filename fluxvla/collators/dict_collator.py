@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
+
 import numpy as np
 import torch
 
@@ -21,7 +23,7 @@ from fluxvla.engines import COLLATORS
 @COLLATORS.register_module()
 class DictCollator:
 
-    def __init__(self, keys=None, meta_keys=None):
+    def __init__(self, keys=None, meta_keys=None, left_pad_values=None):
         """
         Args:
             keys (List[str]): Keys that should be stacked
@@ -31,6 +33,16 @@ class DictCollator:
         """
         self.keys = keys or []
         self.meta_keys = meta_keys or []
+        self.left_pad_values = dict(left_pad_values or {})
+        for key, value in self.left_pad_values.items():
+            if isinstance(value, Mapping):
+                from fluxvla.engines import build_tokenizer_from_cfg
+                tokenizer = build_tokenizer_from_cfg(dict(value))
+                if tokenizer.pad_token_id is None:
+                    raise ValueError(f'Tokenizer for {key} has no pad token')
+                self.left_pad_values[key] = int(tokenizer.pad_token_id)
+        if not self.left_pad_values.keys() <= set(self.keys):
+            raise ValueError('Left-padded fields must be stackable keys')
 
     def __call__(self, batch):
         """
@@ -48,7 +60,18 @@ class DictCollator:
             first_val = values[0]
 
             # stack keys
-            if key in self.keys:
+            if key in self.left_pad_values:
+                vectors = [torch.as_tensor(value) for value in values]
+                if any(vector.ndim != 1 for vector in vectors):
+                    raise ValueError(
+                        f'{key} must contain one sequence per sample')
+                width = max(vector.numel() for vector in vectors)
+                collated[key] = torch.stack([
+                    torch.nn.functional.pad(
+                        vector, (width - vector.numel(), 0),
+                        value=self.left_pad_values[key]) for vector in vectors
+                ])
+            elif key in self.keys:
                 if isinstance(first_val, np.ndarray):
                     collated[key] = torch.from_numpy(np.stack(values))
                 elif isinstance(first_val, torch.Tensor):

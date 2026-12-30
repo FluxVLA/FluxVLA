@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from numbers import Real
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -131,6 +132,10 @@ class DenormalizeLiberoAction:
     mean/std, quantiles, or min_max.
 
     Args:
+        quantile_epsilon (float): Nonnegative finite value added to the
+            quantile range. Defaults to 0.0 for existing behavior; choose
+            1e-6 when matching that normalization convention. Other
+            normalization modes are unaffected.
         norm_stats (str or Dict): Normalization statistics,
             which can be a JSON string or a dictionary
             containing 'mean', 'std', 'q01', 'q99', 'min', and 'max' for each
@@ -168,7 +173,8 @@ class DenormalizeLiberoAction:
                  normalize_gripper_action: bool = True,
                  invert_gripper_action: bool = True,
                  action_norm_mask: List[bool] = None,
-                 clip_normalized_action: bool = False):
+                 clip_normalized_action: bool = False,
+                 quantile_epsilon: float = 0.0):
         if isinstance(norm_stats, str):
             with open(norm_stats, 'r', encoding='utf-8') as f:
                 self.norm_stats = json.load(f)
@@ -182,6 +188,17 @@ class DenormalizeLiberoAction:
         self.invert_gripper_action = invert_gripper_action
         self.action_norm_mask = action_norm_mask
         self.clip_normalized_action = bool(clip_normalized_action)
+        self.quantile_epsilon = self._validate_quantile_epsilon(
+            quantile_epsilon)
+
+    @staticmethod
+    def _validate_quantile_epsilon(value: float) -> float:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError('quantile_epsilon must be a real number')
+        value = float(value)
+        if not np.isfinite(value) or value < 0:
+            raise ValueError('quantile_epsilon must be finite and nonnegative')
+        return value
 
     def __call__(self, data: Dict) -> Dict:
         """Denormalize the data using the provided statistics.
@@ -255,10 +272,13 @@ class DenormalizeLiberoAction:
             mask = np.ones_like(stats['q01'], dtype=bool)  # noqa: E501
         action_high = np.array(stats['q99'])
         action_low = np.array(stats['q01'])
+        action_range = action_high - action_low
+        if self.quantile_epsilon:
+            action_range = action_range + self.quantile_epsilon
         mask = np.array(mask)
         action = np.where(
             mask,
-            0.5 * (normalized_action + 1) * (action_high - action_low) +
+            0.5 * (normalized_action + 1) * action_range +
             action_low,  # noqa: E501
             normalized_action,
         )
@@ -294,6 +314,8 @@ class DenormalizePrivateAction(DenormalizeLiberoAction):
     mean/std, quantiles, or min_max.
 
     Args:
+        quantile_epsilon (float): Nonnegative finite value added only to
+            the quantile range; defaults to 0.0 for existing behavior.
         norm_stats (str or Dict): Normalization statistics,
             which can be a JSON string or a dictionary
             containing 'mean', 'std', 'q01', 'q99', 'min', and 'max' for each
@@ -334,7 +356,8 @@ class DenormalizePrivateAction(DenormalizeLiberoAction):
                  clip_normalized_action: bool = False,
                  statistic_name: str = 'private',
                  discrete_action_dims: List[int] = None,
-                 discrete_norm_type: str = 'min_max'):
+                 discrete_norm_type: str = 'min_max',
+                 quantile_epsilon: float = 0.0):
         if isinstance(norm_stats, str):
             with open(norm_stats, 'r', encoding='utf-8') as f:
                 self.norm_stats = json.load(f)
@@ -347,6 +370,8 @@ class DenormalizePrivateAction(DenormalizeLiberoAction):
         self.action_norm_mask = action_norm_mask
         self.clip_normalized_action = bool(clip_normalized_action)
         self.statistic_name = statistic_name
+        self.quantile_epsilon = self._validate_quantile_epsilon(
+            quantile_epsilon)
         self.discrete_action_dims = (
             list(discrete_action_dims) if discrete_action_dims else None)
         self.discrete_norm_type = discrete_norm_type
@@ -477,14 +502,72 @@ class DenormalizeDeltaAction(DenormalizePrivateAction):
     Quantile/mean-std denormalization is applied first.  Dimensions selected
     by ``delta_action_mask`` are then offset by the current raw robot state;
     unselected dimensions, such as grippers, remain absolute.
+
+    ``preserve_intermediate_dtype=False`` keeps the existing FP32 conversion
+    before state addition. When True, retain the denormalized action and raw
+    state dtypes, using NumPy's in-place addition rules. This does not force
+    FP64; the serving runner still owns the final output dtype conversion.
+
+    Optional mean/std epsilon, horizon validation and gripper threshold are
+    applied only when explicitly configured; legacy callers keep their
+    existing inverse normalization and continuous gripper commands.
+    allowed_action_dims validates the raw width before slicing or NumPy
+    broadcasting; native and padded widths belong in each model's config.
+    Explicit horizon validation keeps the time axis, including H1.
+    gripper_threshold applies only to a single gripper in the last
+    dimension, after finite-value validation; it is not a dual-arm mapping.
     """
 
     def __init__(self,
                  delta_action_mask: List[bool],
                  state_permutation: Optional[List[int]] = None,
                  *args,
+                 preserve_intermediate_dtype: bool = False,
+                 mean_std_epsilon: float = 0.0,
+                 action_horizon: Optional[int] = None,
+                 allowed_action_dims: Optional[List[int]] = None,
+                 gripper_threshold: Optional[float] = None,
                  **kwargs):
         super().__init__(*args, **kwargs)
+        for name, value in (('mean_std_epsilon', mean_std_epsilon),
+                            ('gripper_threshold', gripper_threshold)):
+            if value is not None:
+                if (isinstance(value, (bool, np.bool_))
+                        or not isinstance(value, (int, float, np.number))):
+                    raise TypeError(f'{name} must be a finite real number')
+                if not np.isfinite(value):
+                    raise ValueError(f'{name} must be finite')
+        if mean_std_epsilon is None or mean_std_epsilon < 0:
+            raise ValueError('mean_std_epsilon must be nonnegative')
+        self.mean_std_epsilon = float(mean_std_epsilon)
+        self.gripper_threshold = gripper_threshold
+        if action_horizon is not None:
+            if (isinstance(action_horizon, (bool, np.bool_))
+                    or not isinstance(action_horizon, (int, np.integer))):
+                raise TypeError('action_horizon must be a positive integer')
+            if action_horizon <= 0 or self.action_dim is None:
+                raise ValueError(
+                    'action_horizon requires a positive horizon and action_dim'
+                )
+        self.action_horizon = action_horizon
+        if allowed_action_dims is not None:
+            if (not isinstance(allowed_action_dims, (list, tuple))
+                    or not allowed_action_dims):
+                raise ValueError('allowed_action_dims must be nonempty')
+            for width in allowed_action_dims:
+                if (isinstance(width, (bool, np.bool_))
+                        or not isinstance(width, (int, np.integer))):
+                    raise TypeError(
+                        'allowed_action_dims must contain integers')
+                if (width <= 0 or self.action_dim is None
+                        or width < self.action_dim):
+                    raise ValueError(
+                        'allowed_action_dims must cover action_dim')
+            allowed_action_dims = tuple(allowed_action_dims)
+        self.allowed_action_dims = allowed_action_dims
+        if not isinstance(preserve_intermediate_dtype, bool):
+            raise TypeError('preserve_intermediate_dtype must be a bool')
+        self.preserve_intermediate_dtype = preserve_intermediate_dtype
         self.delta_action_mask = np.asarray(delta_action_mask, dtype=bool)
         if self.delta_action_mask.ndim != 1:
             raise ValueError('delta_action_mask must be one-dimensional')
@@ -500,19 +583,55 @@ class DenormalizeDeltaAction(DenormalizePrivateAction):
                     'state_permutation must contain every index in [0, D) '
                     'exactly once.')
 
+    def _denormalize(self, normalized_action: np.ndarray, stats: Dict):
+        if self.mean_std_epsilon:
+            stats = dict(
+                stats, std=np.asarray(stats['std']) + self.mean_std_epsilon)
+        return super()._denormalize(normalized_action, stats)
+
     def __call__(self, data: Dict) -> np.ndarray:
-        action = np.asarray(super().__call__(data), dtype=np.float32)
+        validate_actions = (
+            self.action_horizon is not None
+            or self.allowed_action_dims is not None
+            or self.gripper_threshold is not None)
+        if validate_actions:
+            raw = np.asarray(data.get('action'))
+            if raw.ndim == 3 and raw.shape[0] == 1:
+                raw = raw[0]
+            if raw.ndim != 2:
+                raise ValueError('Expected action shape [H, D] or [1, H, D], '
+                                 f'got {raw.shape}')
+            if (self.allowed_action_dims is not None
+                    and raw.shape[-1] not in self.allowed_action_dims):
+                raise ValueError(
+                    f'Expected action width in {self.allowed_action_dims}, '
+                    f'got {raw.shape[-1]}')
+            if self.action_dim is not None and raw.shape[-1] < self.action_dim:
+                raise ValueError('Raw action width is smaller than action_dim')
+            if (self.action_horizon is not None
+                    and raw.shape[0] != self.action_horizon):
+                raise ValueError(
+                    f'Expected action horizon {self.action_horizon}, '
+                    f'got {raw.shape[0]}')
+            if not np.isfinite(raw).all():
+                raise ValueError('Raw action commands must be finite')
+            # The parent squeezes [1, D] but keeps the time axis of [1, 1, D].
+            data = dict(data, action=raw[None])
+        dtype = None if self.preserve_intermediate_dtype else np.float32
+        action = np.asarray(super().__call__(data), dtype=dtype)
         state = data.get('state')
         if state is None:
             raise ValueError(
                 'Current raw robot state is required to restore delta '
                 'actions.')
-        state = np.asarray(state, dtype=np.float32)
+        state = np.asarray(state, dtype=dtype)
         if state.ndim == 2 and state.shape[0] == 1:
             state = state[0]
         if state.ndim != 1:
             raise ValueError(
                 f'Current robot state must have shape [D], got {state.shape}.')
+        if validate_actions and not np.isfinite(state).all():
+            raise ValueError('Current raw robot state must be finite')
         if self.state_permutation is not None:
             if state.shape[-1] != self.state_permutation.size:
                 raise ValueError(
@@ -527,6 +646,16 @@ class DenormalizeDeltaAction(DenormalizePrivateAction):
                 f'{action.shape[-1]}/{state.shape[-1]}.')
         action[..., :dims] += np.where(self.delta_action_mask, state[:dims],
                                        0.0)
+        if self.action_horizon is not None:
+            expected = (self.action_horizon, self.action_dim)
+            if action.shape != expected:
+                raise ValueError(
+                    f'Expected finite commands of shape {expected}, '
+                    f'got {action.shape}.')
+        if validate_actions and not np.isfinite(action).all():
+            raise ValueError('Decoded action commands must be finite')
+        if self.gripper_threshold is not None:
+            action[..., -1] = action[..., -1] > self.gripper_threshold
         return action
 
 
@@ -1030,6 +1159,9 @@ class StateFromInputs:
         state_dim (int | None): Padded output dimension.
         out_key (str): Output key for the normalized state (default
             'states').
+        preserve_input_dtype (bool): Skip the initial FP32 cast and preserve
+            the normalization result dtype during optional padding. Defaults
+            to False. Statistics keep their existing conversion rules.
     """
 
     def __init__(self,
@@ -1039,7 +1171,11 @@ class StateFromInputs:
                  clip_norm: bool = False,
                  state_dim: int = None,
                  out_key: str = 'states',
-                 mean_std_clip: Optional[float] = None) -> None:
+                 mean_std_clip: Optional[float] = None,
+                 preserve_input_dtype: bool = False) -> None:
+        if not isinstance(preserve_input_dtype, bool):
+            raise TypeError('preserve_input_dtype must be a bool')
+        self.preserve_input_dtype = preserve_input_dtype
         if norm_type not in {'mean_std', 'quantile', 'min_max'}:
             raise ValueError(f'Unsupported norm_type: {norm_type!r}')
         self.state_key = state_key
@@ -1056,7 +1192,9 @@ class StateFromInputs:
     def __call__(self, data: Dict) -> Dict:
         if self.state_key not in data:
             raise KeyError(f'Missing state key: {self.state_key!r}')
-        state = np.asarray(data[self.state_key], dtype=np.float32)
+        state = np.asarray(
+            data[self.state_key],
+            dtype=None if self.preserve_input_dtype else np.float32)
         if state.ndim != 1 or state.size == 0:
             raise ValueError(
                 f'State {self.state_key!r} must be a nonempty 1-D array, '
@@ -1072,7 +1210,9 @@ class StateFromInputs:
             state = np.clip(state, -1.0, 1.0)
         out = dict(data)
         if self.state_dim is not None:
-            padded = np.zeros(self.state_dim, dtype=np.float32)
+            padded = np.zeros(
+                self.state_dim,
+                dtype=state.dtype if self.preserve_input_dtype else np.float32)
             padded[:state.shape[0]] = state
             out[self.out_key] = padded
         else:
