@@ -163,3 +163,45 @@ class ToolCallingRobocasaDataset:
             'reset_history': bool(inputs.get('is_new_episode', False)),
         }
         return batch, images[0]
+
+
+@DATASETS.register_module()
+class PearRoboLabDataset:
+    """Prepare the two native DROID views for hosted PEAR inference."""
+
+    def __init__(self,
+                 norm_stats=None,
+                 task_suite_name=None,
+                 norm_stats_key=None,
+                 img_keys=None,
+                 camera_names=None,
+                 resize_size=(360, 640)):
+        del norm_stats, task_suite_name, norm_stats_key
+        self.img_keys = img_keys or ['over_shoulder_left_camera', 'wrist_cam']
+        self.camera_names = camera_names or ['over_shoulder', 'wrist']
+        if len(self.img_keys) != 2 or len(self.camera_names) != 2:
+            raise ValueError('PEAR RoboLab requires two camera views')
+        if isinstance(resize_size, int):
+            resize_size = (resize_size, resize_size)
+        height, width = resize_size
+        if any(type(dim) is not int or dim <= 0 for dim in (height, width)):
+            raise ValueError('Expected positive image height and width')
+        self.resize_size = (height, width)
+
+    def __call__(self, inputs):
+        images = []
+        for key in self.img_keys:
+            if key not in inputs:
+                raise KeyError(f'Missing image key: {key!r}')
+            raw = np.asarray(inputs[key])
+            if raw.ndim != 3 or raw.shape[-1] != 3 or raw.dtype != np.uint8:
+                raise ValueError(f'{key} must be a native RGB uint8 image')
+            resized = Image.fromarray(raw).resize(self.resize_size[::-1],
+                                                  Image.Resampling.BILINEAR)
+            images.append(np.asarray(resized).copy())
+        return dict(
+            images=images,
+            image_names=list(self.camera_names),
+            task_description=inputs['task_description'],
+            pear_state=np.asarray(inputs['states']).copy(),
+        ), images[0]

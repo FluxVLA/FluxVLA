@@ -1164,6 +1164,8 @@ VPP2 は、FluxVLA ネイティブサーバーと FluxThemis 評価クライア�
 
 RoboLab 上の DROID ポリシー（PI0.5 H32、PI0 H10、GR00T N1.7 H40）も分散 ZMQ サーバーと FluxThemis ランチャーを使用し、[RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) データセットでトレーニングされています。アセット準備、トレーニング、サービングの詳細は [RoboLab 上の DROID ポリシー](docs/robolab_remote_evaluation.md)を参照してください。
 
+PEAR の学習と RoboLab での評価については、[PEAR ガイド](docs/pear.md)を参照してください。
+
 <details>
 <summary><b>ローカルデバッグ</b></summary>
 

@@ -15,9 +15,10 @@
 
 from .agent_harness_policy import AgentHarnessPolicy
 from .hierarchical_policy import HierarchicalPolicy
-from .vla_policy import ActionChunkProcessor, PolicyOutput, VLAPolicy
+from .vla_policy import (ActionChunkProcessor, PolicyOutput, PolicyStop,
+                         VLAPolicy)
 
 __all__ = [
     'ActionChunkProcessor', 'AgentHarnessPolicy', 'HierarchicalPolicy',
-    'PolicyOutput', 'VLAPolicy'
+    'PolicyOutput', 'PolicyStop', 'VLAPolicy'
 ]

@@ -98,6 +98,7 @@ def bootstrap():
         # importing unrelated training runners or parquet datasets.
         'models.vlas.openai_vla',
         'models.vlas.minimax_vla',
+        'models.vlas.pear_vla',
         'datasets.tool_calling_dataset',
         'transforms.normalize',
         'transforms.robocasa_transforms',

@@ -364,11 +364,21 @@ class FluxVLAEvaluationReportWriter:
                  report_kind=None):
         self.result_root = Path(result_root).expanduser().resolve()
         self.config_path = str(Path(config_path).expanduser().resolve())
-        self.ckpt_path = str(Path(ckpt_path).expanduser().resolve())
+        if ckpt_path is None or not str(ckpt_path).strip():
+            self.ckpt_path = ''
+            self._ckpt_stem = Path(self.config_path).stem
+            self._ckpt_name = Path(self.config_path).stem
+        else:
+            self.ckpt_path = str(Path(ckpt_path).expanduser().resolve())
+            self._ckpt_stem = Path(self.ckpt_path).stem
+            self._ckpt_name = Path(self.ckpt_path).name
         if not isinstance(eval_config, Mapping):
             raise EvaluationEventError('eval_config must be a mapping')
         self.eval_config = dict(eval_config)
         self.report_kind = _resolve_report_kind(self.eval_config, report_kind)
+        self.count_control_failures = _require_bool(
+            self.eval_config.get('count_control_failures', False),
+            'eval.count_control_failures')
         suite_default = 'robocasa' if self.report_kind == 'robocasa' else None
         self.task_suite_name = _require_string(
             _cfg_get(self.eval_config, 'task_suite_name', suite_default),
@@ -812,9 +822,7 @@ class FluxVLAEvaluationReportWriter:
         del state.active_episodes[episode_key]
         scored = state.episodes
         if self.report_kind == 'robolab':
-            scored = [
-                item for item in scored if item['info'].get('native_frozen')
-            ]
+            scored = [item for item in scored if self._counts_for_sr(item)]
         successes = sum(bool(item['success']) for item in scored)
         success_rate = successes / max(1, len(scored)) * 100
         scores = [
@@ -939,11 +947,24 @@ class FluxVLAEvaluationReportWriter:
             if self.report_kind == 'handson' else None)
         return self._write_task_summary_artifacts(state, handson)
 
+    def _counts_for_sr(self, episode):
+        """Count explicit control failures, not interruptions."""
+        info = episode['info']
+        if info.get('native_frozen'):
+            return True
+        if not self.count_control_failures:
+            return False
+        stop = info.get('policy_stop')
+        return (info.get('env_end_reason') == 'physics_diverged' or
+                (isinstance(stop, Mapping)
+                 and stop.get('status') in ('failed', 'blocked') and
+                 episode['termination_reason'] == f"policy_{stop['status']}"))
+
     def _write_task_summary_artifacts(self, state: _RunState, handson) -> Path:
         grouped = defaultdict(list)
         for episode in state.episodes:
             if (self.report_kind == 'robolab'
-                    and not episode['info'].get('native_frozen', False)):
+                    and not self._counts_for_sr(episode)):
                 continue
             grouped[episode['task_index']].append(episode)
         suite_dir = state.run_dir / self.task_suite_name
@@ -1591,8 +1612,7 @@ class FluxVLAEvaluationReportWriter:
 
     def _allocate_run_dir(self, run_name: str) -> tuple[str, Path]:
         """Allocate a timestamp run id without overwriting prior runs."""
-        checkpoint_root = (
-            self.result_root / 'eval_runs' / Path(self.ckpt_path).stem)
+        checkpoint_root = (self.result_root / 'eval_runs' / self._ckpt_stem)
         now = time.time()
         for second_offset in range(86400):
             timestamp = time.strftime('%Y_%m_%d-%H_%M_%S',
@@ -1661,7 +1681,7 @@ class FluxVLAEvaluationReportWriter:
                            max_time) -> None:
         with (state.run_dir / 'summary.csv').open(
                 'w', newline='', encoding='utf-8') as stream:
-            stream.write(f'{Path(self.ckpt_path).name}\n')
+            stream.write(f'{self._ckpt_name}\n')
             writer = csv.writer(stream)
             writer.writerow(['', self.task_suite_name, 'Overall'])
             writer.writerow([
