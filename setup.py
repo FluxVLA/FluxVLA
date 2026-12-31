@@ -68,6 +68,10 @@ setup(
     long_description_content_type='text/markdown',
     url=None,
     packages=find_packages(),
+    package_data={
+        'fluxvla.models.third_party_models':
+        ['pear/ATTRIBUTION.txt', 'pear/LICENSE', 'pear/NOTICE']
+    },
     classifiers=[
         'Programming Language :: Python :: 3',
         'Operating System :: OS Independent',

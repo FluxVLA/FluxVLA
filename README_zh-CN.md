@@ -1153,6 +1153,8 @@ VPP2 通过 FluxVLA 原生服务端和 FluxThemis 评测客户端支持公开发
 
 RoboLab 上的 DROID 策略（PI0.5 H32、PI0 H10 和 GR00T N1.7 H40）同样使用分布式 ZMQ 服务端和 FluxThemis 启动器，基于 [RoboLab DROID LeRobot v3（`robolab_droid_lerobot_v3`）](https://huggingface.co/datasets/limxdynamics/FluxVLAData/tree/main/robolab_droid_lerobot_v3) 数据集训练；数据资产准备、训练与服务部署详见 [RoboLab 上的 DROID 策略](docs/robolab_remote_evaluation.md)。
 
+PEAR 训练和 RoboLab 评测请参阅 [PEAR 接入指南](docs/pear.md)。
+
 <details>
 <summary><b>本地调试</b></summary>
 

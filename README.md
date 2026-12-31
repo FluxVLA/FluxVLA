@@ -1292,6 +1292,8 @@ the distributed ZMQ server and FluxThemis launcher, trained on the
 dataset; see [DROID policies on RoboLab](docs/robolab_remote_evaluation.md)
 for asset preparation, training, and serving.
 
+For PEAR training and RoboLab evaluation, follow the [PEAR guide](docs/pear.md).
+
 <details>
 <summary><b>Local debugging</b></summary>
 

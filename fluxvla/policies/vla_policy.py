@@ -23,6 +23,19 @@ import torch
 from fluxvla.engines.utils.root import POLICIES
 
 
+@dataclass(frozen=True)
+class PolicyStop:
+    """A non-executing policy result, not an inference/server exception.
+
+    ``completed`` is agent-declared completion, not simulator verification.
+    Themis records both separately, saves artifacts and advances to the next
+    job without executing more actions or vetoing the agent's stop.
+    """
+
+    status: str
+    reason: str
+
+
 @dataclass
 class PolicyOutput:
     """A native action chunk or a non-execution status, never dummy actions."""
@@ -39,10 +52,10 @@ class PolicyOutput:
 class ActionChunkProcessor:
     """Convert normalized [1, T, D] VLA output into native [T, A] commands.
 
-    Temporal normalization rows are relative to this prediction. Every
-    state-relative target uses the SAME raw state as its input snapshot.
-    The environment adapter remains responsible for mapping vector slices to
-    its robot's action dictionary and executing those commands.
+    Temporal normalization rows are relative to this prediction. Every state-
+    relative target uses the SAME raw state as its input snapshot. The
+    environment adapter remains responsible for mapping vector slices to its
+    robot's action dictionary and executing those commands.
     """
 
     def __init__(self, denormalize_action, execute_horizon, unnorm_key):
